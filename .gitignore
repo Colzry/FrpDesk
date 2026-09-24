@@ -6,6 +6,9 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
+
+# 依赖锁定文件必须提交：gpui-component / gpui 依赖 zed 的 gpui 但未指定 rev，
+# 只有锁定 Cargo.lock 才能保证构建可复现（见 Cargo.toml 中的说明）
 lerna-debug.log*
 
 node_modules
@@ -13,6 +16,7 @@ dist
 dist-ssr
 *.local
 *.lock
+!Cargo.lock
 
 # Editor directories and files
 .vscode/*

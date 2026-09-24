@@ -393,14 +393,15 @@ impl AppView {
                 let _ = config::delete_config(orig);
             }
         }
-        // 验证 TOML 格式并提取配置信息
-        let (server_addr, proxies) = match config::validate_toml(&self.edit_content) {
+        // 验证 TOML 格式并提取配置信息（同时会规范化换行符、清理不可见字符）
+        let (content, server_addr, proxies) = match config::validate_toml(&self.edit_content) {
             Ok(result) => result,
             Err(e) => {
                 self.set_status_message(format!("保存失败：{}", e), MessageLevel::Error, cx);
                 return;
             }
         };
+        self.edit_content = content;
         match config::save_config(
             &name,
             &self.edit_content,
