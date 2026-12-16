@@ -1,15 +1,15 @@
 //! 配置列表页面：卡片网格展示所有配置，支持分页（每页最多8个配置 + 1个添加卡 = 9个，3行×3列）
 
-use crate::config::FrpcConfigMeta;
+use crate::config::ConfigMeta;
 use crate::icons::AppIcon;
 use crate::message;
 use crate::message::MessageLevel;
+use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariant, ButtonVariants};
+use gpui::component::dialog::DialogButtonProps;
+use gpui::component::spinner::Spinner;
+use gpui::component::{ActiveTheme, Disableable, Icon, Sizable, Size, WindowExt};
 use gpui::prelude::*;
 use gpui::{div, px, ClipboardItem, FontWeight};
-use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariant, ButtonVariants};
-use gpui_component::dialog::DialogButtonProps;
-use gpui_component::spinner::Spinner;
-use gpui_component::{ActiveTheme, Disableable, Icon, Sizable, Size, WindowExt};
 
 use crate::app::AppView;
 
@@ -17,9 +17,11 @@ use crate::app::AppView;
 const PAGE_SIZE: usize = 8;
 
 pub fn render(view: &mut AppView, cx: &mut Context<AppView>) -> gpui::AnyElement {
-    let configs = view.configs.clone();
+    let configs = view.filtered(cx);
     let running_keys: Vec<String> = view.running.keys().cloned().collect();
-    let current_page = view.config_page;
+    let current_page = view
+        .config_page
+        .min(configs.len().saturating_sub(1) / PAGE_SIZE);
 
     let total_pages = ((configs.len() + PAGE_SIZE - 1) / PAGE_SIZE).max(1);
     let page_configs: Vec<_> = configs
@@ -61,12 +63,19 @@ pub fn render(view: &mut AppView, cx: &mut Context<AppView>) -> gpui::AnyElement
                         .child(format!("共 {} 个配置", view.configs.len())),
                 )
                 .child(
+                    Button::new("add-rathole")
+                        .label("+ rathole")
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.open_add_config(crate::config::RATHOLE_TEMPLATE, window, cx)
+                        })),
+                )
+                .child(
                     Button::new("btn-add-config")
                         .primary()
                         .icon(AppIcon::Plus)
-                        .label("添加配置")
+                        .label("frpc")
                         .on_click(cx.listener(|view, _event, window, cx| {
-                            view.open_add_config(window, cx);
+                            view.open_add_config(crate::config::FRPC_TEMPLATE, window, cx);
                         })),
                 ),
         );
@@ -82,14 +91,14 @@ pub fn render(view: &mut AppView, cx: &mut Context<AppView>) -> gpui::AnyElement
 
     for config_item in &page_configs {
         let is_running = running_keys.contains(&config_item.name);
-        let card = render_config_card(config_item, is_running, cx);
+        let card = render_config_card(config_item, is_running, view, cx);
         grid = grid.child(card);
     }
 
     // 添加配置的虚线卡片（始终显示在最后）
     let add_card = div()
-        .w(px(240.0))
-        .h(px(180.0))
+        .w(px(266.0))
+        .h(px(222.0))
         .rounded(px(8.0))
         .border_2()
         .border_dashed()
@@ -103,7 +112,7 @@ pub fn render(view: &mut AppView, cx: &mut Context<AppView>) -> gpui::AnyElement
         .hover(|s| s.border_color(cx.theme().primary))
         .id("add-card")
         .on_click(cx.listener(|view, _event, window, cx| {
-            view.open_add_config(window, cx);
+            view.open_add_config(crate::config::FRPC_TEMPLATE, window, cx);
         }))
         .child(
             div()
@@ -125,7 +134,7 @@ pub fn render(view: &mut AppView, cx: &mut Context<AppView>) -> gpui::AnyElement
     let remainder = total_items % 3;
     if remainder != 0 {
         for _ in 0..(3 - remainder) {
-            grid = grid.child(div().w(px(240.0)).h(px(180.0)));
+            grid = grid.child(div().w(px(266.0)).h(px(222.0)));
         }
     }
 
@@ -170,7 +179,7 @@ pub fn render(view: &mut AppView, cx: &mut Context<AppView>) -> gpui::AnyElement
                     .label("下一页")
                     .when(!has_next, |b| b.disabled(true))
                     .on_click(cx.listener(move |view, _event, _window, cx| {
-                        let total = ((view.configs.len() + PAGE_SIZE - 1) / PAGE_SIZE).max(1);
+                        let total = view.filtered(cx).len().div_ceil(PAGE_SIZE).max(1);
                         if view.config_page + 1 < total {
                             view.config_page += 1;
                             cx.notify();
@@ -200,7 +209,10 @@ pub fn render(view: &mut AppView, cx: &mut Context<AppView>) -> gpui::AnyElement
         );
     }
 
-    content = content.child(header).child(scrollable);
+    content = content
+        .child(header)
+        .child(crate::dashboard::toolbar(view, cx))
+        .child(scrollable);
 
     div()
         .relative()
@@ -214,8 +226,9 @@ pub fn render(view: &mut AppView, cx: &mut Context<AppView>) -> gpui::AnyElement
 }
 
 fn render_config_card(
-    meta: &FrpcConfigMeta,
+    meta: &ConfigMeta,
     is_running: bool,
+    view: &AppView,
     cx: &mut Context<AppView>,
 ) -> gpui::AnyElement {
     let name = meta.name.clone();
@@ -224,11 +237,36 @@ fn render_config_card(
     let name_for_delete = name.clone();
     let name_for_copy = name.clone();
 
-    let status_text = if is_running { "运行中" } else { "未启动" };
-    let status_color = if is_running {
+    let busy = view.busy(&name);
+    let status_text = if let Some(act) = view.pending.get(&name) {
+        format!("{}中", act.label())
+    } else {
+        view.failed
+            .get(&name)
+            .or_else(|| view.connection.get(&name))
+            .cloned()
+            .unwrap_or("已停止".into())
+    };
+    let n = name.clone();
+    let fav = meta.clone();
+    let select = name.clone();
+    let version = meta
+        .version
+        .as_ref()
+        .map(|v| format!("v{v}"))
+        .or_else(|| view.updates.versions.get(&meta.client).cloned())
+        .unwrap_or("默认".into());
+    let elapsed = view
+        .running
+        .get(&name)
+        .map(|p| format!(" · {}m", p.uptime() / 60))
+        .unwrap_or_default();
+    let status_color = if view.failed.contains_key(&name) || status_text == "连接异常" {
+        cx.theme().danger
+    } else if is_running {
         cx.theme().success
     } else {
-        cx.theme().danger
+        cx.theme().muted_foreground
     };
 
     let server_addr_display = if meta.server_addr.is_empty() {
@@ -261,8 +299,8 @@ fn render_config_card(
     let proxy_empty = meta.proxies.is_empty();
 
     div()
-        .w(px(240.0))
-        .h(px(180.0))
+        .w(px(266.0))
+        .h(px(222.0))
         .rounded(px(8.0))
         .border_1()
         .border_color(cx.theme().border)
@@ -309,7 +347,11 @@ fn render_config_card(
                                         })),
                                 ),
                         )
-                        .child(div().text_xs().text_color(status_color).child(status_text))
+                        .child(div().text_xs().text_color(status_color).child(format!(
+                            "{} · {}",
+                            meta.client.label(),
+                            status_text
+                        )))
                         .child(
                             div()
                                 .w(px(8.0))
@@ -317,6 +359,59 @@ fn render_config_card(
                                 .rounded(px(4.0))
                                 .bg(status_color),
                         ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_x_1()
+                .child(
+                    Button::new(format!("sel-{name}"))
+                        .with_size(Size::XSmall)
+                        .ghost()
+                        .label(if view.panel.selected.contains(&name) {
+                            "☑"
+                        } else {
+                            "☐"
+                        })
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if !v.panel.selected.insert(select.clone()) {
+                                v.panel.selected.remove(&select);
+                            }
+                            cx.notify()
+                        })),
+                )
+                .child(
+                    Button::new(format!("fav-{name}"))
+                        .with_size(Size::XSmall)
+                        .ghost()
+                        .label(if meta.favorite { "★" } else { "☆" })
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            let mut f = fav.clone();
+                            f.favorite = !f.favorite;
+                            if let Err(e) = crate::config::edit_meta(f) {
+                                v.feedback(Err(e), cx)
+                            }
+                            v.reload_configs(cx)
+                        })),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("{version}{elapsed} {}", meta.group)),
+                )
+                .child(
+                    Button::new(format!("detail-{name}"))
+                        .with_size(Size::XSmall)
+                        .ghost()
+                        .label("详情 / 日志")
+                        .on_click(cx.listener(move |v, _, w, cx| v.show_detail(&n, w, cx))),
                 ),
         )
         // 分割线
@@ -362,6 +457,15 @@ fn render_config_card(
                 );
             } else {
                 for (ptype, local, remote) in &proxy_items {
+                    if meta.client == crate::config::Client::Rathole {
+                        section = section.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("{ptype} · 本地端口 {local}")),
+                        );
+                        continue;
+                    }
                     let ptype = ptype.clone();
                     let local = local.clone();
                     let remote = remote.clone();
@@ -434,6 +538,7 @@ fn render_config_card(
             // 停止 / 启动
             actions = actions.child(div().flex_1().flex().justify_center().child(if is_running {
                 Button::new(format!("btn-stop-{}", name))
+                    .disabled(busy)
                     .custom(
                         ButtonCustomVariant::new(cx)
                             .foreground(cx.theme().danger)
@@ -443,11 +548,12 @@ fn render_config_card(
                     .tooltip("停止")
                     .icon(AppIcon::Square)
                     .on_click(cx.listener(move |view, _event, _window, cx| {
-                        view.stop_config(&name_for_action, cx);
+                        view.act(&name_for_action, crate::manager::Action::Stop, cx);
                     }))
                     .into_any_element()
             } else {
                 Button::new(format!("btn-start-{}", name))
+                    .disabled(busy)
                     .custom(
                         ButtonCustomVariant::new(cx)
                             .foreground(cx.theme().success)
@@ -457,7 +563,7 @@ fn render_config_card(
                     .tooltip("启动")
                     .icon(AppIcon::Play)
                     .on_click(cx.listener(move |view, _event, _window, cx| {
-                        view.start_config(&name_for_action, cx);
+                        view.act(&name_for_action, crate::manager::Action::Start, cx);
                     }))
                     .into_any_element()
             }));
@@ -468,11 +574,12 @@ fn render_config_card(
                 actions = actions.child(divider()).child(
                     div().flex_1().flex().justify_center().child(
                         Button::new(format!("btn-restart-{}", name))
+                            .disabled(busy)
                             .ghost()
                             .tooltip("重启")
                             .icon(AppIcon::RotateCcw)
                             .on_click(cx.listener(move |view, _event, _window, cx| {
-                                view.restart_config(&name_for_restart, cx);
+                                view.act(&name_for_restart, crate::manager::Action::Restart, cx);
                             })),
                     ),
                 );
@@ -483,6 +590,7 @@ fn render_config_card(
                 .child(
                     div().flex_1().flex().justify_center().child(
                         Button::new(format!("btn-edit-{}", name))
+                            .disabled(busy || is_running)
                             .ghost()
                             .tooltip("编辑")
                             .icon(AppIcon::SquarePen)
@@ -495,6 +603,7 @@ fn render_config_card(
                 .child(
                     div().flex_1().flex().justify_center().child(
                         Button::new(format!("btn-delete-{}", name))
+                            .disabled(busy || is_running)
                             .ghost()
                             .tooltip("删除")
                             .icon(AppIcon::Trash)

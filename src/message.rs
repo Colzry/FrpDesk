@@ -1,9 +1,9 @@
 //! 消息提示组件：悬浮在顶部中间，支持 info / success / warning / error 四种类型
 
 use crate::icons::AppIcon;
+use gpui::component::{IconNamed, ThemeColor};
 use gpui::prelude::*;
 use gpui::{div, img, px, SharedString};
-use gpui_component::{IconNamed, ThemeColor};
 
 /// 消息类型
 #[derive(Clone, Debug, PartialEq)]

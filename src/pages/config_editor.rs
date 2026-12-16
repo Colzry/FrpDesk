@@ -2,12 +2,13 @@
 
 use crate::icons::AppIcon;
 use crate::message;
+use gpui::component::button::{Button, ButtonVariants};
+use gpui::component::input::{Editor, Input};
+use gpui::component::switch::Switch;
+use gpui::component::ActiveTheme;
+use gpui::component::Disableable;
 use gpui::prelude::*;
 use gpui::{div, px, FontWeight};
-use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{Editor, Input};
-use gpui_component::switch::Switch;
-use gpui_component::ActiveTheme;
 
 use crate::app::{AppView, Page};
 
@@ -85,7 +86,7 @@ pub fn render(view: &mut AppView, cx: &mut Context<AppView>) -> gpui::AnyElement
                     div()
                         .text_sm()
                         .text_color(cx.theme().foreground)
-                        .child("配置内容 (TOML)"),
+                        .child("TOML 配置 · 含 [client] 时使用 rathole，否则使用 frpc"),
                 )
                 .child(Editor::new(&view.content_input).h_full()),
         )
@@ -128,6 +129,18 @@ pub fn render(view: &mut AppView, cx: &mut Context<AppView>) -> gpui::AnyElement
                 .py(px(16.0))
                 .gap_x(px(12.0))
                 .child(
+                    Button::new("verify")
+                        .disabled(view.validating)
+                        .label(if view.validating {
+                            "校验中…"
+                        } else {
+                            "校验配置"
+                        })
+                        .on_click(
+                            cx.listener(|v, _, window, cx| v.validate_editor(false, window, cx)),
+                        ),
+                )
+                .child(
                     Button::new("btn-cancel")
                         .label("取消")
                         .on_click(cx.listener(|view, _event, _window, cx| {
@@ -137,10 +150,11 @@ pub fn render(view: &mut AppView, cx: &mut Context<AppView>) -> gpui::AnyElement
                 )
                 .child(
                     Button::new("btn-save")
+                        .disabled(view.validating)
                         .primary()
                         .label("保存")
                         .on_click(cx.listener(|view, _event, _window, cx| {
-                            view.save_config(cx);
+                            view.validate_editor(true, _window, cx);
                         })),
                 ),
         )

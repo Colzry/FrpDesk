@@ -2,16 +2,24 @@
 
 #![windows_subsystem = "windows"]
 mod app;
+mod client_process;
 mod config;
+mod dashboard;
 mod download;
-mod frpc_mg;
 mod icons;
+mod ipc;
 mod logger;
+mod manager;
 mod message;
 mod pages;
+mod runtime;
 mod service;
 mod sidebar;
+mod storage;
 mod theme;
+mod tray;
+mod updates;
+mod versions;
 
 use crate::logger::init_logging;
 use anyhow::{Context, Result};
@@ -39,6 +47,11 @@ fn ensure_single_instance() -> Option<windows_sys::Win32::Foundation::HANDLE> {
 }
 
 fn main() -> Result<()> {
+    if env::args().nth(1).as_deref() == Some("--scm") {
+        init_logging()?;
+        return service::admin(&env::args().nth(2).unwrap_or_default())
+            .inspect_err(|e| log::error!("服务操作失败：{e:#}"));
+    }
     // 交互模式下检查单实例
     let _mutex_guard = if !env::args().any(|a| a == service::SERVICE_ARG) {
         match ensure_single_instance() {
@@ -57,6 +70,7 @@ fn main() -> Result<()> {
         service::run_service_dispatcher().context("服务调度器启动失败")
     } else {
         log::info!("在交互模式下启动");
+        storage::recover()?;
         service::check_and_run_app().context("交互模式运行失败")
     }
 }

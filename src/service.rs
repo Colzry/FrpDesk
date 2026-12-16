@@ -1,315 +1,15 @@
-//! Windows 服务管理：注册/注销/状态检查 + 服务调度器
-//!
-
+//! Windows service lifecycle and supervisor.
 use anyhow::{Context, Result};
-use std::collections::HashSet;
-use std::env;
-use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration;
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::Security::{
-    InitializeSecurityDescriptor, SetSecurityDescriptorDacl, SECURITY_ATTRIBUTES,
-    SECURITY_DESCRIPTOR,
+use std::{
+    env,
+    ffi::OsString,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
 };
-use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE,
-    OPEN_EXISTING, PIPE_ACCESS_INBOUND,
-};
-use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_WAIT,
-};
-use windows_sys::Win32::System::Threading::{
-    CreateEventW, OpenEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
-};
-
-/// 服务停止信号，由 SCM 停止事件设置
 static SERVICE_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
-
-// Event access constants
-const EVENT_MODIFY_STATE: u32 = 0x0002;
-const WAIT_OBJECT_0: u32 = 0;
-const WAIT_TIMEOUT: u32 = 0x102;
-const GENERIC_WRITE: u32 = 0x40000000;
-
-/// Named pipe for guard_stopped IPC: UI sends STOP/START/CLEAR commands
-const PIPE_NAME: &str = "\\\\.\\pipe\\FrpcGuardStopped";
-
-fn pipe_name_utf16() -> Vec<u16> {
-    PIPE_NAME.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-/// "Global\FrpcGuardChanged" as UTF-16 with null terminator
-fn guard_event_name() -> Vec<u16> {
-    "Global\\FrpcGuardChanged\0".encode_utf16().collect()
-}
-
-/// Create a named event with NULL DACL (allows cross-session access)
-///
-/// The service runs as SYSTEM (session 0) and the UI runs as the user (session 1+).
-/// A NULL DACL grants everyone access to the named event.
-fn create_named_event(name: &[u16], desc: &str) -> Result<HANDLE> {
-    let mut sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
-
-    unsafe {
-        if InitializeSecurityDescriptor(&mut sd as *mut _ as *mut _, 1) == 0 {
-            return Err(anyhow::anyhow!("无法初始化安全描述符"));
-        }
-        // NULL DACL = everyone has access
-        if SetSecurityDescriptorDacl(&mut sd as *mut _ as *mut _, 1, std::ptr::null(), 0) == 0 {
-            return Err(anyhow::anyhow!("无法设置安全描述符 DACL"));
-        }
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: &mut sd as *mut _ as *mut _,
-            bInheritHandle: 0,
-        };
-        let event = CreateEventW(&sa, 0, 0, name.as_ptr());
-        if event == 0 {
-            return Err(anyhow::anyhow!("无法创建{}事件", desc));
-        }
-        Ok(event)
-    }
-}
-
-/// Signal a named event by name. Does nothing if the event doesn't exist.
-fn signal_named_event(name: &[u16]) {
-    unsafe {
-        let event = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
-        if event != 0 {
-            SetEvent(event);
-            CloseHandle(event);
-        }
-    }
-}
-
-/// Signal the guard change event to wake up the service.
-/// Called by the UI after toggling process guard.
-pub fn signal_guard_changed() {
-    signal_named_event(&guard_event_name());
-}
-
-/// "Global\FrpcProcessChanged" as UTF-16 with null terminator
-fn process_changed_event_name() -> Vec<u16> {
-    "Global\\FrpcProcessChanged\0".encode_utf16().collect()
-}
-
-/// Signal the process changed event to wake up the UI.
-/// Called by the service after restarting a process via guard.
-pub fn signal_process_changed() {
-    signal_named_event(&process_changed_event_name());
-}
-
-/// Wait for the process changed event or timeout.
-/// Returns true if the event was signaled, false if timed out.
-/// Used by the UI health monitor to react immediately to service restarts.
-pub fn wait_process_changed(timeout_ms: u32) -> bool {
-    const SYNCHRONIZE: u32 = 0x00100000;
-    unsafe {
-        let event = OpenEventW(SYNCHRONIZE, 0, process_changed_event_name().as_ptr());
-        if event == 0 {
-            std::thread::sleep(Duration::from_millis(timeout_ms as u64));
-            return false;
-        }
-        let result = WaitForSingleObject(event, timeout_ms);
-        CloseHandle(event);
-        result == WAIT_OBJECT_0
-    }
-}
-
-/// UI 调用：通过命名管道向 Service 发送命令
-///
-/// 命令格式：
-/// - `STOP:config_name` — 将配置加入手动停止列表
-/// - `START:config_name` — 将配置从手动停止列表移除
-/// - `CLEAR` — 清空手动停止列表
-/// - `TRACK:config_name:pid` — 通知 Service 将 UI 启动的进程纳入守护跟踪
-pub fn send_guard_stopped_command(command: &str) {
-    // 重试 3 次，每次间隔 50ms，应对管道短暂不可用的情况
-    // （DisconnectNamedPipe 到下一次 CreateNamedPipeW 之间的间隙）
-    let mut last_error: u32 = 0;
-    for attempt in 0..3u32 {
-        unsafe {
-            let handle = CreateFileW(
-                pipe_name_utf16().as_ptr(),
-                GENERIC_WRITE,
-                0,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                0,
-                0,
-            );
-            if handle == INVALID_HANDLE_VALUE {
-                last_error = GetLastError();
-                if attempt < 2 {
-                    std::thread::sleep(Duration::from_millis(50));
-                    continue;
-                }
-                break;
-            }
-            let data = format!("{}\n", command);
-            let mut bytes_written = 0u32;
-            WriteFile(
-                handle,
-                data.as_ptr(),
-                data.len() as u32,
-                &mut bytes_written,
-                std::ptr::null_mut(),
-            );
-            FlushFileBuffers(handle);
-            CloseHandle(handle);
-            return;
-        }
-    }
-
-    // 管道不存在（ERROR_FILE_NOT_FOUND=2）通常表示服务未运行，
-    // 此时 STOP/START 等命令没有接收方，属正常情况，只记调试日志；
-    // 其他错误（拒绝访问、持续占用等）才需要告警提示。
-    if last_error == 2 {
-        log::debug!("服务未运行，跳过管道命令 '{}' ({})", command, PIPE_NAME);
-    } else {
-        log::warn!(
-            "无法连接到命名管道 {}（已重试 3 次，错误码 {}）: {}",
-            PIPE_NAME,
-            last_error,
-            command
-        );
-    }
-}
-
-/// 创建命名管道服务器（带 NULL DACL，允许跨会话访问）
-fn create_named_pipe_server() -> Result<HANDLE> {
-    let mut sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
-    unsafe {
-        if InitializeSecurityDescriptor(&mut sd as *mut _ as *mut _, 1) == 0 {
-            return Err(anyhow::anyhow!("无法初始化安全描述符"));
-        }
-        if SetSecurityDescriptorDacl(&mut sd as *mut _ as *mut _, 1, std::ptr::null(), 0) == 0 {
-            return Err(anyhow::anyhow!("无法设置安全描述符 DACL"));
-        }
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: &mut sd as *mut _ as *mut _,
-            bInheritHandle: 0,
-        };
-        let handle = CreateNamedPipeW(
-            pipe_name_utf16().as_ptr(),
-            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-            1,
-            0,
-            4096,
-            0,
-            &sa,
-        );
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(anyhow::anyhow!("无法创建命名管道"));
-        }
-        Ok(handle)
-    }
-}
-
-/// 启动命名管道监听线程，接收 UI 发送的命令（STOP/START/CLEAR/TRACK）
-fn start_guard_stopped_pipe(
-    guard_stopped: Arc<Mutex<HashSet<String>>>,
-    processes: Arc<Mutex<Vec<(String, FrpcProcess)>>>,
-    auto_start_map: Arc<std::collections::HashMap<String, (PathBuf, PathBuf)>>,
-) {
-    thread::spawn(move || {
-        loop {
-            let pipe = match create_named_pipe_server() {
-                Ok(h) => h,
-                Err(e) => {
-                    log::error!("创建命名管道失败: {:?}", e);
-                    thread::sleep(Duration::from_secs(1));
-                    continue;
-                }
-            };
-
-            // 等待客户端连接
-            if unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) } == 0 {
-                let err = unsafe { GetLastError() };
-                // ERROR_PIPE_CONNECTED (535) 也算连接成功
-                if err != 535 {
-                    unsafe { CloseHandle(pipe) };
-                    continue;
-                }
-            }
-
-            // 读取数据
-            let mut buffer = [0u8; 4096];
-            let mut bytes_read = 0u32;
-            let success = unsafe {
-                ReadFile(
-                    pipe,
-                    buffer.as_mut_ptr(),
-                    buffer.len() as u32,
-                    &mut bytes_read,
-                    std::ptr::null_mut(),
-                )
-            };
-
-            if success != 0 && bytes_read > 0 {
-                let data = String::from_utf8_lossy(&buffer[..bytes_read as usize]);
-                for line in data.lines() {
-                    let line = line.trim();
-                    if let Some(name) = line.strip_prefix("STOP:") {
-                        let mut gs = guard_stopped.lock().unwrap();
-                        gs.insert(name.to_string());
-                        log::info!("[{}] 已加入手动停止列表（管道）", name);
-                    } else if let Some(name) = line.strip_prefix("START:") {
-                        let mut gs = guard_stopped.lock().unwrap();
-                        gs.remove(name);
-                        log::info!("[{}] 已从手动停止列表移除（管道）", name);
-                    } else if line == "CLEAR" {
-                        let mut gs = guard_stopped.lock().unwrap();
-                        gs.clear();
-                        log::info!("手动停止列表已清空（管道）");
-                    } else if let Some(remainder) = line.strip_prefix("TRACK:") {
-                        // UI 启动了进程，通知 Service 纳入守护跟踪
-                        // 格式: TRACK:config_name:pid
-                        if let Some((name, pid_str)) = remainder.split_once(':') {
-                            if let Ok(pid) = pid_str.parse::<u32>() {
-                                if let Some((exe, conf)) = auto_start_map.get(name) {
-                                    let mut proc_list = processes.lock().unwrap();
-                                    // 已在跟踪列表中，跳过
-                                    if proc_list.iter().any(|(n, _)| n == name) {
-                                        log::debug!("[{}] 已在守护跟踪列表中，跳过", name);
-                                    } else {
-                                        let process = FrpcProcess::from_pid(
-                                            pid,
-                                            name.to_string(),
-                                            exe.clone(),
-                                            conf.clone(),
-                                        );
-                                        proc_list.push((name.to_string(), process));
-                                        log::info!(
-                                            "[{}] UI 通知 TRACK (PID: {})，已纳入守护跟踪",
-                                            name,
-                                            pid
-                                        );
-                                    }
-                                } else {
-                                    log::debug!("[{}] 不在自启动列表中，跳过 TRACK", name);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            unsafe {
-                DisconnectNamedPipe(pipe);
-                CloseHandle(pipe);
-            }
-        }
-    });
-}
 use windows_service::service::{
     ServiceAccess, ServiceControlAccept, ServiceErrorControl, ServiceExitCode, ServiceInfo,
     ServiceStartType, ServiceState, ServiceStatus, ServiceType,
@@ -319,10 +19,9 @@ use windows_service::service_dispatcher;
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
 use crate::config;
-use crate::frpc_mg::FrpcProcess;
 
 pub const SERVICE_NAME: &str = "FrpcService";
-pub const DISPLAY_NAME: &str = "FRP Client Service";
+pub const DISPLAY_NAME: &str = "FrpDesk Client Service";
 pub const SERVICE_ARG: &str = "--service";
 
 // =========================================================================
@@ -330,78 +29,162 @@ pub const SERVICE_ARG: &str = "--service";
 // =========================================================================
 
 /// 服务预检查结果
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PreCheckResult {
+    Starting,
+    Stopping,
+    Pending,
+    Unknown,
     Running,
     Stopped,
+    StoppedUnverified,
+    Manual,
     NotRegistered,
+}
+
+impl PreCheckResult {
+    pub fn registered(self) -> bool {
+        !matches!(self, Self::Unknown | Self::NotRegistered)
+    }
+    pub fn busy(self) -> bool {
+        matches!(
+            self,
+            Self::Starting | Self::Stopping | Self::Pending | Self::Unknown
+        )
+    }
+
+    pub fn display(self, guard: bool) -> ServiceDisplay {
+        use ServiceDisplay as D;
+        match self {
+            Self::NotRegistered => D::Off,
+            Self::Unknown => D::Unknown,
+            Self::Starting => D::Starting,
+            Self::Stopping => D::Stopping,
+            Self::Pending => D::Changing,
+            Self::Running if guard => D::Guarding,
+            Self::Running => D::Launching,
+            Self::Stopped | Self::Manual | Self::StoppedUnverified if guard => D::Interrupted,
+            Self::StoppedUnverified => D::Unknown,
+            Self::Stopped => D::AutoStart,
+            Self::Manual => D::Manual,
+        }
+    }
+}
+
+/// 结合系统服务状态和守护设置，区分正常待机与守护中断。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceDisplay {
+    Off,
+    AutoStart,
+    Manual,
+    Guarding,
+    Interrupted,
+    Starting,
+    Stopping,
+    Launching,
+    Changing,
+    Unknown,
+}
+impl ServiceDisplay {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "未启用",
+            Self::AutoStart => "已启用开机自启",
+            Self::Manual => "未启用自启",
+            Self::Guarding => "守护运行中",
+            Self::Interrupted => "守护异常",
+            Self::Starting => "正在启动",
+            Self::Stopping => "正在停止",
+            Self::Launching => "执行自启中",
+            Self::Changing => "状态切换中",
+            Self::Unknown => "状态未知",
+        }
+    }
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Off => "尚未注册 Windows 服务。仍可在配置列表手动启动客户端。",
+            Self::AutoStart => {
+                "开机时会启动勾选「开机自启动」的实例。任务完成后服务正常退出，客户端可继续运行。"
+            }
+            Self::Manual => {
+                "服务已注册，但 Windows 未设为自动启动。可通过「修复服务」恢复开机自启。"
+            }
+            Self::Guarding => "服务正在监控启用了开机自启动的实例。手动停止的实例不会自动重启。",
+            Self::Interrupted => {
+                "进程守护已开启，但服务已停止。点击「恢复守护」重新启动服务，或关闭守护开关。"
+            }
+            Self::Starting => "正在启动 Windows 服务，请稍候。",
+            Self::Stopping => "正在停止 Windows 服务，已启动的客户端将继续运行。",
+            Self::Launching => "正在启动勾选了开机自启动的实例，完成后服务将自动退出。",
+            Self::Changing => "Windows 服务状态正在变化，请稍候。",
+            Self::Unknown => "无法读取 Windows 服务状态，请检查服务访问权限。",
+        }
+    }
 }
 
 /// 检查服务状态并启动 GUI
 pub fn check_and_run_app() -> Result<()> {
-    let pre_check = check_service_status()?;
+    let pre_check = read_status();
     crate::app::run_app(pre_check);
     Ok(())
 }
 
-/// 检查 Windows 服务当前状态
-pub(crate) fn check_service_status() -> Result<PreCheckResult> {
-    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
-    if let Ok(service) = manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
-        let status = service.query_status()?;
-        match status.current_state {
-            ServiceState::Running => Ok(PreCheckResult::Running),
-            ServiceState::Stopped => Ok(PreCheckResult::Stopped),
-            _ => Err(anyhow::anyhow!(
-                "服务处于非预期状态：{:?}",
-                status.current_state
-            )),
-        }
-    } else {
-        Ok(PreCheckResult::NotRegistered)
-    }
+pub fn read_status() -> PreCheckResult {
+    check_service_status().unwrap_or_else(|e| {
+        log::warn!("无法查询服务状态：{e:#}");
+        PreCheckResult::Unknown
+    })
 }
 
-// =========================================================================
-//  服务注册 / 注销
-// =========================================================================
+fn check_service_status() -> Result<PreCheckResult> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
+        Ok(service) => service,
+        Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1060) => {
+            return Ok(PreCheckResult::NotRegistered)
+        }
+        Err(e) => return Err(e.into()),
+    };
+    Ok(match service.query_status()?.current_state {
+        ServiceState::Running => PreCheckResult::Running,
+        ServiceState::Stopped => {
+            match open(ServiceAccess::QUERY_CONFIG).and_then(|s| Ok(s.query_config()?.start_type)) {
+                Ok(ServiceStartType::AutoStart) => PreCheckResult::Stopped,
+                Ok(_) => PreCheckResult::Manual,
+                Err(_) => PreCheckResult::StoppedUnverified,
+            }
+        }
+        ServiceState::StartPending => PreCheckResult::Starting,
+        ServiceState::StopPending => PreCheckResult::Stopping,
+        _ => PreCheckResult::Pending,
+    })
+}
 
-/// 注册 Windows 服务（如果已存在则先删除再重建）
+/// 仅创建新服务，避免误删同名服务及其账户和恢复设置。
 pub(crate) fn install_service() -> Result<()> {
-    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::all())?;
-
-    // 如果服务已存在，先停止并删除
-    if let Ok(service) = manager.open_service(
-        SERVICE_NAME,
-        ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
-    ) {
-        log::info!("服务 {} 已存在，尝试删除旧服务", SERVICE_NAME);
-        stop_service_if_running(&service)?;
-        service.delete().context("无法删除旧服务")?;
-        std::thread::sleep(Duration::from_millis(500));
-    }
-
-    // 创建新服务
+    anyhow::ensure!(
+        check_service_status()? == PreCheckResult::NotRegistered,
+        "同名服务已存在，已保留原服务"
+    );
     let manager =
-        ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CREATE_SERVICE)?;
-    let exe_path = env::current_exe().context("无法获取当前可执行文件路径")?;
-    manager
+        ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CREATE_SERVICE)
+            .context("无法注册服务，请以管理员身份运行")?;
+    prepare_account()?;
+    let service = manager
         .create_service(
-            &ServiceInfo {
-                name: OsString::from(SERVICE_NAME),
-                display_name: OsString::from(DISPLAY_NAME),
-                service_type: ServiceType::OWN_PROCESS,
-                start_type: ServiceStartType::AutoStart,
-                error_control: ServiceErrorControl::Normal,
-                executable_path: PathBuf::from(&exe_path),
-                launch_arguments: vec![OsString::from(SERVICE_ARG)],
-                dependencies: vec![],
-                account_name: None,
-                account_password: None,
-            },
-            ServiceAccess::all(),
+            &info()?,
+            ServiceAccess::CHANGE_CONFIG | ServiceAccess::START | ServiceAccess::DELETE,
         )
-        .context("创建服务失败，请确保以管理员身份运行")?;
+        .context("无法创建服务")?;
+    if let Err(e) = configure(&service) {
+        service.delete()?;
+        return Err(e);
+    }
+    if let Err(e) = service
+        .set_description("启动 FrpDesk 中启用自启动的 frpc 和 rathole 客户端，并按设置守护进程。")
+    {
+        log::warn!("无法设置服务说明：{e}");
+    }
     log::info!("服务 {} 已成功注册（重启电脑后生效）", SERVICE_NAME);
 
     Ok(())
@@ -409,11 +192,13 @@ pub(crate) fn install_service() -> Result<()> {
 
 /// 注销 Windows 服务（先停止再删除）
 pub(crate) fn uninstall_service() -> Result<()> {
-    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::all())?;
-    let service = manager.open_service(
-        SERVICE_NAME,
-        ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
-    )?;
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = manager
+        .open_service(
+            SERVICE_NAME,
+            ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
+        )
+        .context("无法注销服务，请以管理员身份运行")?;
     stop_service_if_running(&service)?;
     service.delete().context("无法删除服务")?;
     log::info!("服务 {} 已删除", SERVICE_NAME);
@@ -432,13 +217,25 @@ pub(crate) fn start_service() -> Result<()> {
         log::info!("服务 {} 已在运行", SERVICE_NAME);
         return Ok(());
     }
-    service.start(&[] as &[&str]).context("无法启动服务")?;
+    if status.current_state != ServiceState::StartPending {
+        service.start(&[] as &[&str]).context("无法启动服务")?;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match service.query_status()?.current_state {
+            ServiceState::Running => break,
+            ServiceState::Stopped if !config::load_settings().process_guard => break,
+            ServiceState::StartPending if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(200))
+            }
+            state => anyhow::bail!("服务未进入运行状态：{state:?}"),
+        }
+    }
     log::info!("服务 {} 已启动", SERVICE_NAME);
     Ok(())
 }
 
 /// 停止 Windows 服务
-#[allow(dead_code)]
 pub(crate) fn stop_service() -> Result<()> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     let service = manager.open_service(
@@ -448,7 +245,7 @@ pub(crate) fn stop_service() -> Result<()> {
     stop_service_if_running(&service)
 }
 
-/// 重启 Windows 服务（先停止再启动，不影响已运行的 frpc 进程）
+/// 重启 Windows 服务（先停止再启动，不影响已运行的客户端进程）
 #[allow(dead_code)]
 pub(crate) fn restart_service() -> Result<()> {
     stop_service()?;
@@ -456,33 +253,15 @@ pub(crate) fn restart_service() -> Result<()> {
     start_service()
 }
 
-/// 启动一个 frpc 配置进程（无连接回调）
-#[allow(dead_code)]
-pub fn start_frpc_process(name: &str) -> Result<FrpcProcess> {
-    start_frpc_process_with_sender(name, None)
-}
-
-/// 启动一个 frpc 配置进程，可传入连接成功回调
-pub fn start_frpc_process_with_sender(
-    name: &str,
-    on_connected: Option<Sender<()>>,
-) -> Result<FrpcProcess> {
-    let exe_path = config::frpc_exe_path().context("无法获取 frpc.exe 路径")?;
-    let config_path = config::config_toml_path(name).context("无法获取配置文件路径")?;
-    FrpcProcess::start(name.to_string(), exe_path, config_path, on_connected)
-}
-
-// =========================================================================
-//  内部辅助
-// =========================================================================
-
 /// 如果服务正在运行则停止它
 fn stop_service_if_running(service: &windows_service::service::Service) -> Result<()> {
     let status = service.query_status()?;
     if status.current_state == ServiceState::Stopped {
         return Ok(());
     }
-    service.stop().context("无法停止服务")?;
+    if status.current_state != ServiceState::StopPending {
+        service.stop().context("无法停止服务")?;
+    }
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         let status = service.query_status()?;
@@ -525,185 +304,21 @@ fn run_service() -> Result<()> {
         .context("无法注册服务控制处理程序")?;
     set_service_status(&status_handle, ServiceState::StartPending)?;
 
-    let mut settings = config::load_settings();
-
-    // 服务启动时始终启动所有自启动配置（进程守护只负责崩溃后重启）
-    // processes 共享给管道线程（TRACK 命令需要添加进程）
-    let processes: Arc<Mutex<Vec<(String, FrpcProcess)>>> =
-        Arc::new(Mutex::new(start_auto_start_processes()));
-
-    {
-        let proc_list = processes.lock().unwrap();
-        log::info!(
-            "服务已启动，进程守护: {}，已跟踪 {} 个进程",
-            settings.process_guard,
-            proc_list.len()
-        );
+    let manager = Arc::new(Mutex::new(crate::manager::Supervisor::default()));
+    let guard = config::load_settings().process_guard;
+    if guard {
+        crate::ipc::listen(manager.clone())?;
     }
+    manager.lock().unwrap().boot(guard)?;
     set_service_status(&status_handle, ServiceState::Running)?;
-
-    // 进程守护未开启时：启动自启动配置后立即退出
-    // frpc 进程会继续作为孤儿进程运行
-    if !settings.process_guard {
-        log::info!("进程守护未开启，服务退出（已启动自启动配置）");
-        set_service_status(&status_handle, ServiceState::Stopped)?;
-        return Ok(());
-    }
-
-    // auto_start_map 共享给管道线程（TRACK 命令需要查找 exe/conf）
-    let auto_start_map = Arc::new(discover_auto_start_map());
-
-    // 创建跨进程命名事件，UI 可通过信号通知服务
-    let guard_event = create_named_event(&guard_event_name(), "进程守护")?;
-    let process_changed_event = create_named_event(&process_changed_event_name(), "进程状态变更")?;
-
-    // 通过命名管道接收 UI 的命令（STOP/START/CLEAR/TRACK）
-    let guard_stopped: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-    start_guard_stopped_pipe(
-        Arc::clone(&guard_stopped),
-        Arc::clone(&processes),
-        Arc::clone(&auto_start_map),
-    );
-
-    loop {
-        if SERVICE_STOP_REQUESTED.load(Ordering::SeqCst) {
-            log::info!("收到服务停止信号");
-            unsafe {
-                CloseHandle(guard_event);
-                CloseHandle(process_changed_event);
-            }
-            set_service_status(&status_handle, ServiceState::Stopped)?;
-            return Ok(());
-        }
-
-        // 使用命名事件等待 1 秒，替代 thread::sleep
-        // - WAIT_OBJECT_0: guard_event 信号化（进程守护开关切换）
-        // - WAIT_TIMEOUT: 超时，继续检查进程状态
-        let wait_result = unsafe { WaitForMultipleObjects(1, [guard_event].as_ptr(), 0, 1000) };
-        match wait_result {
-            WAIT_OBJECT_0 => {
-                settings.process_guard = !settings.process_guard;
-                log::info!(
-                    "收到进程守护变更信号，process_guard={}",
-                    settings.process_guard
-                );
-                if settings.process_guard {
-                    // 开启进程守护：清理已在守护关闭期间退出的进程
-                    // 只监控开启后存活的进程，避免重启之前已死的进程
-                    let mut proc_list = processes.lock().unwrap();
-                    let before = proc_list.len();
-                    proc_list.retain(|(_, proc)| FrpcProcess::is_pid_running(proc.pid()));
-                    let after = proc_list.len();
-                    if before != after {
-                        log::info!(
-                            "进程守护已开启，清理 {} 个已退出进程，当前跟踪 {} 个",
-                            before - after,
-                            after
-                        );
-                    } else {
-                        log::info!("进程守护已开启，当前跟踪 {} 个进程", after);
-                    }
-                } else {
-                    // 关闭进程守护：退出服务，frpc 进程继续作为孤儿进程运行
-                    log::info!("进程守护已关闭，服务退出");
-                    unsafe {
-                        CloseHandle(guard_event);
-                        CloseHandle(process_changed_event);
-                    }
-                    set_service_status(&status_handle, ServiceState::Stopped)?;
-                    return Ok(());
-                }
-            }
-            WAIT_TIMEOUT => {} // 超时，继续检查进程状态
-            _ => {
-                log::error!("WaitForMultipleObjects 返回未知状态: {}", wait_result);
-            }
-        }
-
-        // 进程守护开启：检查是否有进程退出并重启
-        // Phase 1: 检测已退出的进程，构建重启候选列表
-        let mut restart_list = Vec::new();
-        {
-            let gs = guard_stopped.lock().unwrap();
-            let mut proc_list = processes.lock().unwrap();
-            proc_list.retain(|(name, proc)| {
-                if FrpcProcess::is_pid_running(proc.pid()) {
-                    true
-                } else {
-                    if gs.contains(name) {
-                        log::info!("[{}] 进程已退出（UI 手动停止，不重启）", name);
-                    } else {
-                        // 暂不重启，等 grace period 后再确认
-                        log::info!("[{}] 进程已退出，等待确认后重启", name);
-                        restart_list.push(name.clone());
-                    }
-                    false
-                }
-            });
-        }
-
-        // Phase 2: 等待 500ms 给 STOP 命令到达的时间，然后重新检查 guard_stopped
-        if !restart_list.is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            let gs = guard_stopped.lock().unwrap();
-            let mut proc_list = processes.lock().unwrap();
-            for name in &restart_list {
-                if gs.contains(name) {
-                    log::info!("[{}] 等待期间收到停止命令，取消重启", name);
-                    continue;
-                }
-                if let Some((exe, conf)) = auto_start_map.get(name) {
-                    match FrpcProcess::start(name.clone(), exe.clone(), conf.clone(), None) {
-                        Ok(p) => {
-                            log::info!("[{}] 进程守护重启成功", name);
-                            proc_list.push((name.clone(), p));
-                        }
-                        Err(e) => log::error!("[{}] 进程守护重启失败: {:?}", name, e),
-                    }
-                }
-            }
-            // 通知 UI 更新界面显示
-            signal_process_changed();
+    while guard && !SERVICE_STOP_REQUESTED.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_secs(1));
+        if !SERVICE_STOP_REQUESTED.load(Ordering::SeqCst) {
+            manager.lock().unwrap().tick();
         }
     }
+    set_service_status(&status_handle, ServiceState::Stopped)
 }
-
-/// 启动所有自启动配置（跳过已运行的），返回进程列表
-fn start_auto_start_processes() -> Vec<(String, FrpcProcess)> {
-    let running_frpc = discover_running_frpc_processes();
-    let instances = match discover_auto_start_instances() {
-        Ok(v) => v,
-        Err(e) => {
-            log::error!("发现自启动配置失败: {:?}", e);
-            return Vec::new();
-        }
-    };
-    let mut processes = Vec::new();
-    for (id, exe, conf) in instances {
-        if let Some((_, pid)) = running_frpc.iter().find(|(n, _)| n == &id) {
-            if FrpcProcess::is_pid_running(*pid) {
-                let process = FrpcProcess::from_pid(*pid, id.clone(), exe, conf);
-                log::info!("[{}] 检测到已运行的进程 (PID: {})", id, pid);
-                processes.push((id, process));
-                continue;
-            }
-        }
-        match FrpcProcess::start(id.clone(), exe, conf, None) {
-            Ok(p) => {
-                log::info!("[{}] frpc 进程已启动", id);
-                processes.push((id, p));
-            }
-            Err(e) => log::error!("启动 frpc 实例失败: {:?}", e),
-        }
-    }
-    if processes.is_empty() {
-        log::warn!("没有任何 frpc 进程成功启动");
-    } else {
-        log::info!("成功启动 {} 个 frpc 实例", processes.len());
-    }
-    processes
-}
-
 fn set_service_status(
     handle: &windows_service::service_control_handler::ServiceStatusHandle,
     state: ServiceState,
@@ -717,166 +332,223 @@ fn set_service_status(
         current_state: state,
         controls_accepted: controls,
         exit_code: ServiceExitCode::Win32(0),
-        checkpoint: 0,
-        wait_hint: Duration::ZERO,
+        checkpoint: u32::from(state == ServiceState::StartPending),
+        wait_hint: if state == ServiceState::StartPending {
+            Duration::from_secs(20)
+        } else {
+            Duration::ZERO
+        },
         process_id: None,
     })?;
     Ok(())
 }
-
-fn discover_auto_start_instances() -> Result<Vec<(String, PathBuf, PathBuf)>> {
-    let frpc_exe = config::frpc_exe_path().context("无法获取 frpc.exe 路径")?;
-    if !frpc_exe.exists() {
-        return Ok(Vec::new());
-    }
-    let mut instances = Vec::new();
-    for meta in config::get_auto_start_configs().unwrap_or_default() {
-        let conf = config::config_toml_path(&meta.name)?;
-        if conf.exists() {
-            instances.push((meta.name.clone(), frpc_exe.clone(), conf));
-        }
-    }
-    Ok(instances)
+fn info() -> Result<ServiceInfo> {
+    Ok(ServiceInfo {
+        name: OsString::from(SERVICE_NAME),
+        display_name: OsString::from(DISPLAY_NAME),
+        service_type: ServiceType::OWN_PROCESS,
+        start_type: ServiceStartType::AutoStart,
+        error_control: ServiceErrorControl::Normal,
+        executable_path: env::current_exe()?,
+        launch_arguments: vec![OsString::from(SERVICE_ARG)],
+        dependencies: vec![],
+        account_name: Some(OsString::from(r"NT AUTHORITY\LocalService")),
+        account_password: None,
+    })
 }
 
-/// 发现自启动配置，返回 name -> (exe, conf) 的映射
-fn discover_auto_start_map() -> std::collections::HashMap<String, (PathBuf, PathBuf)> {
-    let mut map = std::collections::HashMap::new();
-    let frpc_exe = match config::frpc_exe_path() {
-        Ok(p) if p.exists() => p,
-        _ => return map,
-    };
-    for meta in config::get_auto_start_configs().unwrap_or_default() {
-        if let Ok(conf) = config::config_toml_path(&meta.name) {
-            if conf.exists() {
-                map.insert(meta.name.clone(), (frpc_exe.clone(), conf));
-            }
-        }
-    }
-    map
+fn open(access: ServiceAccess) -> Result<windows_service::service::Service> {
+    Ok(
+        ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?
+            .open_service(SERVICE_NAME, access)?,
+    )
 }
-
-/// 发现当前正在运行的 frpc 进程，匹配到已有配置
-///
-/// 返回 (配置名, PID) 的列表。优先使用 wmic（快速），失败则回退到 PowerShell。
-pub fn discover_running_frpc_processes() -> Vec<(String, u32)> {
+#[cfg(not(test))]
+pub fn service_pid() -> Result<Option<u32>> {
+    Ok(open(ServiceAccess::QUERY_STATUS)?
+        .query_status()?
+        .process_id)
+}
+pub fn path_changed() -> Result<bool> {
+    let cfg = open(ServiceAccess::QUERY_CONFIG)?.query_config()?;
+    anyhow::ensure!(
+        matches!(
+            cfg.display_name.to_str(),
+            Some("FrpDesk Client Service" | "FRP Client Service")
+        ),
+        "同名服务不属于 FrpDesk"
+    );
+    let txt = cfg.executable_path.to_string_lossy();
+    let command = txt
+        .trim()
+        .strip_suffix(SERVICE_ARG)
+        .context("同名服务不属于 FrpDesk")?
+        .trim()
+        .trim_matches('"');
+    Ok(!crate::client_process::same(
+        std::path::Path::new(command),
+        &env::current_exe()?,
+    ))
+}
+fn prepare_account() -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
     use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-    let frpc_exe = match config::frpc_exe_path() {
-        Ok(p) => p,
-        Err(_) => return Vec::new(),
+    let base = config::conf_dir()?.with_file_name("logs");
+    let acl = std::path::PathBuf::from(env::var_os("SystemRoot").context("找不到系统目录")?)
+        .join("System32/icacls.exe");
+    let root = env::current_exe()?.parent().unwrap().to_owned();
+    for (p, perm) in [
+        (root, "RX"),
+        (env::current_exe()?, "RX"),
+        (config::bin_dir()?, "(OI)(CI)RX"),
+        (config::conf_dir()?, "(OI)(CI)RX"),
+        (base, "(OI)(CI)M"),
+        (config::conf_dir()?.join("runtime"), "(OI)(CI)M"),
+    ] {
+        if !p.exists() {
+            std::fs::create_dir_all(&p)?;
+        }
+        anyhow::ensure!(
+            p.symlink_metadata()?.file_attributes() & 0x400 == 0,
+            "不支持重解析目录"
+        );
+        let status = std::process::Command::new(&acl)
+            .arg(&p)
+            .arg("/grant")
+            .arg(format!("*S-1-5-19:{perm}"))
+            .creation_flags(0x08000000)
+            .output()?;
+        anyhow::ensure!(
+            status.status.success(),
+            "无法配置 LocalService 权限：{}",
+            p.display()
+        );
+    }
+    Ok(())
+}
+fn configure(s: &windows_service::service::Service) -> Result<()> {
+    use windows_service::service::{
+        ServiceAction, ServiceActionType, ServiceFailureActions, ServiceFailureResetPeriod,
     };
-    if !frpc_exe.exists() {
-        return Vec::new();
+    s.set_delayed_auto_start(config::load_settings().delayed)?;
+    s.update_failure_actions(ServiceFailureActions {
+        reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86400)),
+        reboot_msg: None,
+        command: None,
+        actions: Some(
+            [10, 30, 120, 0]
+                .into_iter()
+                .map(|secs| ServiceAction {
+                    action_type: if secs == 0 {
+                        ServiceActionType::None
+                    } else {
+                        ServiceActionType::Restart
+                    },
+                    delay: Duration::from_secs(secs),
+                })
+                .collect(),
+        ),
+    })?;
+    Ok(())
+}
+pub fn admin(action: &str) -> Result<()> {
+    if action == "install" {
+        return install_service();
     }
-
-    let configs = config::load_configs().unwrap_or_default();
-    if configs.is_empty() {
-        return Vec::new();
+    let changed = path_changed()?;
+    anyhow::ensure!(!changed || action == "repair", "服务路径不匹配，请先修复");
+    match action {
+        "uninstall" => uninstall_service(),
+        "start" => start_service(),
+        "stop" => stop_service(),
+        "restart" => restart_service(),
+        "repair" => {
+            let s = open(
+                ServiceAccess::CHANGE_CONFIG
+                    | ServiceAccess::QUERY_STATUS
+                    | ServiceAccess::STOP
+                    | ServiceAccess::START,
+            )?;
+            let running = s.query_status()?.current_state == ServiceState::Running;
+            prepare_account()?;
+            stop_service_if_running(&s)?;
+            s.change_config(&info()?)?;
+            configure(&s)?;
+            if running {
+                start_service()?
+            }
+            Ok(())
+        }
+        "delay" => {
+            open(ServiceAccess::CHANGE_CONFIG)?
+                .set_delayed_auto_start(config::load_settings().delayed)?;
+            Ok(())
+        }
+        _ => anyhow::bail!("未知服务操作"),
     }
-    let conf_dir = config::conf_dir().unwrap_or_default();
-
-    // 尝试 wmic（快速），失败或无输出则回退到 PowerShell
-    let stdout = match std::process::Command::new("wmic")
-        .args([
-            "process",
-            "where",
-            "name='frpc.exe'",
-            "get",
-            "ProcessId,CommandLine",
-            "/FORMAT:CSV",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    {
-        Ok(o) if !o.stdout.is_empty() => String::from_utf8_lossy(&o.stdout).into_owned(),
-        _ => {
-            log::debug!("wmic 不可用或无输出，尝试 PowerShell");
-            match std::process::Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command",
-                    "Get-CimInstance Win32_Process -Filter \"Name='frpc.exe'\" | Select-Object ProcessId,CommandLine | ConvertTo-CSV -NoTypeInformation"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-            {
-                Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-                _ => {
-                    log::warn!("PowerShell 也无法获取进程信息");
-                    return Vec::new();
-                }
-            }
-        }
-    };
-
-    if stdout.trim().is_empty() {
-        return Vec::new();
+}
+pub fn manage(action: &'static str) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{Foundation::*, System::Threading::*, UI::Shell::*};
+    if unsafe { IsUserAnAdmin() } != 0 {
+        return admin(action);
     }
-
-    let mut result = Vec::new();
-
-    for line in stdout.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
+    let exe: Vec<u16> = env::current_exe()?
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let verb: Vec<u16> = "runas".encode_utf16().chain([0]).collect();
+    let args: Vec<u16> = format!("--scm {action}")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    unsafe {
+        let mut sh: SHELLEXECUTEINFOW = std::mem::zeroed();
+        sh.cbSize = std::mem::size_of_val(&sh) as u32;
+        sh.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sh.lpVerb = verb.as_ptr();
+        sh.lpFile = exe.as_ptr();
+        sh.lpParameters = args.as_ptr();
+        if ShellExecuteExW(&mut sh) == 0 {
+            return Err(std::io::Error::last_os_error().into());
         }
-
-        let fields = parse_csv_line(line);
-
-        // 跳过标题行
-        if fields
-            .iter()
-            .any(|f| f == "ProcessId" || f == "CommandLine" || f == "Node")
-        {
-            continue;
-        }
-
-        // 解析 PID 和命令行（wmic: Node,CommandLine,ProcessId；PowerShell: ProcessId,CommandLine）
-        let (pid, cmd_line) = if fields.len() >= 3 {
-            match fields[2].trim().parse::<u32>() {
-                Ok(p) => (p, fields[1].as_str()),
-                Err(_) => continue,
-            }
-        } else if fields.len() == 2 {
-            if let Ok(p) = fields[0].trim().parse::<u32>() {
-                (p, fields[1].as_str())
-            } else if let Ok(p) = fields[1].trim().parse::<u32>() {
-                (p, fields[0].as_str())
-            } else {
-                continue;
-            }
-        } else {
-            continue;
-        };
-
-        // 匹配配置
-        for config_meta in &configs {
-            let config_path = conf_dir.join(format!("{}.toml", config_meta.name));
-            let config_path_str = config_path.to_string_lossy();
-            if cmd_line.contains(&*config_path_str) {
-                result.push((config_meta.name.clone(), pid));
-                break;
-            }
-        }
+        let mut code = 1;
+        WaitForSingleObject(sh.hProcess, 60000);
+        GetExitCodeProcess(sh.hProcess, &mut code);
+        CloseHandle(sh.hProcess);
+        anyhow::ensure!(code == 0, "服务操作失败或超时，请查看日志");
     }
-
-    result
+    Ok(())
 }
 
-/// CSV 行解析，支持引号包裹的字段
-fn parse_csv_line(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    for ch in line.chars() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            ',' if !in_quotes => {
-                fields.push(current.trim().to_string());
-                current.clear();
+#[cfg(test)]
+mod tests {
+    use super::{PreCheckResult as S, ServiceDisplay as D};
+    #[test]
+    fn stopped_service_depends_on_mode() {
+        assert_eq!(S::Stopped.display(false), D::AutoStart);
+        assert_eq!(S::Stopped.display(true), D::Interrupted);
+        assert_eq!(S::Manual.display(false), D::Manual);
+        assert_eq!(S::Manual.display(true), D::Interrupted);
+        assert_eq!(S::StoppedUnverified.display(false), D::Unknown);
+        assert_eq!(S::StoppedUnverified.display(true), D::Interrupted);
+        assert_eq!(S::Running.display(true), D::Guarding);
+        assert_eq!(S::Running.display(false), D::Launching);
+    }
+    #[test]
+    fn transitions_and_unknown_are_not_guard_failures() {
+        for enabled in [false, true] {
+            for (raw, expected) in [
+                (S::Starting, D::Starting),
+                (S::Stopping, D::Stopping),
+                (S::Pending, D::Changing),
+                (S::Unknown, D::Unknown),
+            ] {
+                assert_eq!(raw.display(enabled), expected);
+                assert!(raw.busy());
             }
-            _ => current.push(ch),
+            assert_eq!(S::NotRegistered.display(enabled), D::Off);
         }
     }
-    fields.push(current.trim().to_string());
-    fields
 }

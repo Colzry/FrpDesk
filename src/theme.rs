@@ -1,7 +1,7 @@
 //! 主题管理模块：加载自定义主题、切换主题、保存偏好
 
+use gpui::component::theme::{Theme, ThemeMode, ThemeRegistry};
 use gpui::App;
-use gpui_component::theme::{Theme, ThemeMode, ThemeRegistry};
 use std::sync::RwLock;
 
 /// 当前主题名称（全局状态）
@@ -129,7 +129,7 @@ pub fn save_theme_preference(theme_name: &str) {
             let _ = std::fs::create_dir_all(parent);
         }
         let content = format!("{{\"theme\": \"{}\"}}", theme_name);
-        let _ = std::fs::write(&path, content);
+        let _ = crate::storage::write(&path, content);
     }
 }
 

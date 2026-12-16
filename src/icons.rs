@@ -1,7 +1,7 @@
 //! 自定义图标定义
 
+use gpui::component::IconNamed;
 use gpui::SharedString;
-use gpui_component::IconNamed;
 use std::borrow::Cow;
 
 /// 自定义图标枚举
@@ -121,12 +121,12 @@ impl gpui::AssetSource for AppAssets {
                 include_bytes!("../icons/square-pen.svg") as &[u8],
             )),
             "icons/trash.svg" => Some(Cow::Borrowed(include_bytes!("../icons/trash.svg") as &[u8])),
-            _ => None,
+            _ => return gpui::assets::Assets.load(path),
         };
         Ok(data)
     }
 
     fn list(&self, _path: &str) -> anyhow::Result<Vec<SharedString>> {
-        Ok(vec![])
+        gpui::assets::Assets.list(_path)
     }
 }

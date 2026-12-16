@@ -1,9 +1,18 @@
-//! frpc 下载与解压模块
-
-use anyhow::{Context, Result};
-use std::fs;
-use std::io::{Read, Write};
-use std::path::Path;
+//! 从官方发布记录选择 Windows 稳定版，验证后在 bin 目录原子替换。
+use crate::config::Client;
+use anyhow::{ensure, Context, Result};
+use semver::Version;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{Cursor, Read, Write},
+    os::windows::process::CommandExt,
+    path::Path,
+    process::Command,
+    time::Duration,
+};
+use tempfile::TempPath;
 
 /// GitHub 代理地址列表，按优先级排序
 const PROXY_URLS: &[&str] = &[
@@ -21,312 +30,325 @@ const PROXY_URLS: &[&str] = &[
     "https://ghproxy.cn/",
 ];
 
-/// 检查 bin/ 目录下是否存在 frpc.exe
-pub fn has_frpc_executable(exe_dir: &Path) -> bool {
-    // 检查新的 bin/ 目录结构
-    exe_dir.join("bin").join("frpc.exe").exists()
+impl Client {
+    fn repo(self) -> &'static str {
+        match self {
+            Self::Frpc => "fatedier/frp",
+            Self::Rathole => "rathole-org/rathole",
+        }
+    }
+    fn package(self, version: &Version) -> String {
+        match self {
+            Self::Frpc => format!(
+                "frp_{version}_windows_{}.zip",
+                if cfg!(target_arch = "aarch64") {
+                    "arm64"
+                } else {
+                    "amd64"
+                }
+            ),
+            Self::Rathole => "rathole-x86_64-pc-windows-msvc.zip".into(),
+        }
+    }
 }
 
-/// 获取最新 release 版本号（如 "v0.70.0"）
-fn get_latest_release_tag(client: &reqwest::blocking::Client) -> Result<String> {
-    let url = "https://api.github.com/repos/fatedier/frp/releases/latest";
-    let resp = client
-        .get(url)
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36")
-        .send()
-        .context("无法获取最新版本信息")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow::anyhow!(
-            "获取最新版本信息失败: HTTP {}",
-            resp.status()
-        ));
-    }
-
-    let json: serde_json::Value = resp.json().context("解析版本信息失败")?;
-    let tag = json["tag_name"]
-        .as_str()
-        .context("无法从 API 响应中获取 tag_name")?;
-
-    Ok(tag.to_string())
+#[derive(Clone, Debug, Deserialize)]
+struct Asset {
+    name: String,
+    browser_download_url: String,
+    size: u64,
+    digest: Option<String>,
+}
+#[derive(Deserialize)]
+struct Release {
+    tag_name: String,
+    #[serde(default)]
+    body: Option<String>,
+    draft: bool,
+    prerelease: bool,
+    assets: Vec<Asset>,
+}
+#[derive(Clone, Debug)]
+pub struct Package {
+    pub client: Client,
+    pub version: Version,
+    pub notes: String,
+    pub url: String,
+    asset: Asset,
 }
 
-/// 带进度回调的下载
-fn download_with_progress(
-    client: &reqwest::blocking::Client,
-    url: &str,
-    dest: &Path,
-    on_progress: &(dyn Fn(u64, u64) + Sync),
-) -> Result<()> {
-    let resp = client
-        .get(url)
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36")
-        .send()
-        .context("无法发起下载请求")?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow::anyhow!("下载失败: HTTP {}", resp.status()));
+fn package(client: Client, release: Release) -> Option<Package> {
+    let version = Version::parse(release.tag_name.trim_start_matches('v')).ok()?;
+    if release.draft || release.prerelease || !version.pre.is_empty() {
+        return None;
     }
+    let name = client.package(&version);
+    let url = format!(
+        "https://github.com/{}/releases/download/{}/{}",
+        client.repo(),
+        release.tag_name,
+        name
+    );
+    let asset = release
+        .assets
+        .into_iter()
+        .find(|a| a.name == name && a.browser_download_url == url)?;
+    Some(Package {
+        client,
+        notes: release.body.unwrap_or_default().chars().take(180).collect(),
+        url: format!(
+            "https://github.com/{}/releases/tag/{}",
+            client.repo(),
+            release.tag_name
+        ),
+        version,
+        asset,
+    })
+}
 
-    let total_size = resp.content_length().unwrap_or(0);
-    let mut file = fs::File::create(dest).context("无法创建临时文件")?;
-    let mut downloaded: u64 = 0;
-    let mut buffer = [0u8; 8192];
-    let mut reader = resp;
+fn http(timeout: u64) -> Result<reqwest::blocking::Client> {
+    Ok(reqwest::blocking::Client::builder()
+        .user_agent("FrpDesk")
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(timeout))
+        .build()?)
+}
 
-    on_progress(0, total_size);
-
-    loop {
-        let bytes_read = reader.read(&mut buffer).context("读取下载数据失败")?;
-        if bytes_read == 0 {
+pub fn catalog(client: Client) -> Result<Vec<Package>> {
+    let http = http(25)?;
+    let mut packages = Vec::new();
+    for page in 1.. {
+        let url = format!(
+            "https://api.github.com/repos/{}/releases?per_page=100&page={page}",
+            client.repo()
+        );
+        let items: Vec<Release> = http.get(url).send()?.error_for_status()?.json()?;
+        let last = items.len() < 100;
+        packages.extend(items.into_iter().filter_map(|r| package(client, r)));
+        if last {
             break;
         }
-        file.write_all(&buffer[..bytes_read])
-            .context("写入文件失败")?;
-        downloaded += bytes_read as u64;
-        on_progress(downloaded, total_size);
     }
-
-    file.flush()?;
-    Ok(())
+    packages.sort_by(|a, b| b.version.cmp(&a.version));
+    packages.dedup_by(|a, b| a.version == b.version);
+    ensure!(!packages.is_empty(), "未找到可用的 Windows 稳定版");
+    Ok(packages)
 }
 
-/// 需要从 zip 中提取的文件名
-const EXTRACT_FILES: &[&str] = &["frpc.exe"];
-
-/// 解压失败且原因是 frpc.exe 被运行中的进程占用（Windows 下无法替换运行中的 exe）
-#[derive(Debug)]
-struct FileInUseError;
-
-impl std::fmt::Display for FileInUseError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "frpc.exe 正在运行，文件被占用")
-    }
+fn parse_version(s: &str) -> Option<Version> {
+    s.split_whitespace()
+        .find_map(|v| Version::parse(v.trim_start_matches('v')).ok())
 }
 
-impl std::error::Error for FileInUseError {}
-
-/// 判断错误是否为 Windows 下“文件被进程占用/锁定”
-fn is_file_in_use_err(e: &std::io::Error) -> bool {
-    #[cfg(windows)]
-    {
-        // ERROR_ACCESS_DENIED=5, ERROR_SHARING_VIOLATION=32, ERROR_LOCK_VIOLATION=33
-        matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33))
+pub fn installed(client: Client) -> Result<Option<Version>> {
+    let path = client.executable()?;
+    if !path.is_file() {
+        return Ok(None);
     }
-    #[cfg(not(windows))]
-    {
-        let _ = e;
-        false
-    }
+    let output = Command::new(path)
+        .arg("--version")
+        .creation_flags(0x08000000)
+        .output()?;
+    ensure!(output.status.success(), "读取版本失败");
+    parse_version(&String::from_utf8_lossy(&output.stdout))
+        .or_else(|| parse_version(&String::from_utf8_lossy(&output.stderr)))
+        .map(Some)
+        .context("无法识别版本")
 }
 
-/// 从 zip 文件中提取 frpc.exe 到目标目录（bin/）
-fn extract_frpc_from_zip(zip_path: &Path, dest_dir: &Path) -> Result<()> {
-    // 确保 bin/ 目录存在
-    fs::create_dir_all(dest_dir).context("无法创建 bin 目录")?;
-
-    let file = fs::File::open(zip_path).context("无法打开下载的 zip 文件")?;
-    let mut archive = zip::ZipArchive::new(file).context("无法解析 zip 文件")?;
-
-    let mut found_exe = false;
-
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).context("无法读取 zip 条目")?;
-        let entry_name = entry.mangled_name();
-
-        let file_name = match entry_name.file_name() {
-            Some(n) => n.to_string_lossy().to_string(),
-            None => continue,
-        };
-
-        // 只提取 frpc.exe（可能在子目录中，如 frp_0.70.0_windows_amd64/）
-        if EXTRACT_FILES.contains(&file_name.as_str()) {
-            let out_path = dest_dir.join(&*file_name);
-            let tmp_path = dest_dir.join(format!("{}.tmp", file_name));
-
-            // 先解压到临时文件，避免中途失败破坏现有的 frpc.exe
-            let mut out_file = match fs::File::create(&tmp_path) {
-                Ok(f) => f,
-                Err(e) => return Err(anyhow::anyhow!("无法创建 {}: {}", file_name, e)),
-            };
-            if let Err(e) = std::io::copy(&mut entry, &mut out_file) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(anyhow::anyhow!("解压 {} 失败: {}", file_name, e));
-            }
-            drop(out_file);
-
-            // 用临时文件替换目标文件。Windows 下若 frpc.exe 正在运行，重命名会失败；
-            // 这里重试几次以容忍杀毒软件等造成的短暂文件占用。
-            let mut last_err: Option<std::io::Error> = None;
-            for _ in 0..3 {
-                match fs::rename(&tmp_path, &out_path) {
-                    Ok(()) => {
-                        last_err = None;
-                        break;
-                    }
-                    Err(e) => {
-                        last_err = Some(e);
-                        std::thread::sleep(std::time::Duration::from_millis(300));
-                    }
-                }
-            }
-            let _ = fs::remove_file(&tmp_path);
-
-            if let Some(e) = last_err {
-                if is_file_in_use_err(&e) {
-                    // frpc.exe 正被运行中的进程锁定，无法替换
-                    return Err(FileInUseError.into());
-                }
-                return Err(anyhow::anyhow!("无法替换 {}: {}", file_name, e));
-            }
-
-            log::info!("已将 {} 解压到 {:?}", file_name, out_path);
-            if file_name == "frpc.exe" {
-                found_exe = true;
-            }
-        }
-    }
-
-    if found_exe {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("下载的 zip 文件中未找到 frpc.exe"))
-    }
-}
-
-/// 检查是否有新版本可用
-///
-/// 返回 Some(latest_tag) 如果有更新，None 如果已是最新
-pub fn check_update() -> Result<Option<String>> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let bin_dir = exe_dir.join("bin");
-    let exe_path = bin_dir.join("frpc.exe");
-
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .context("创建 HTTP 客户端失败")?;
-
-    let tag = get_latest_release_tag(&client)?;
-
-    if exe_path.exists() {
-        let mut cmd = std::process::Command::new(&exe_path);
-        cmd.arg("--version");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        if let Ok(output) = cmd.output() {
-            let version_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if version_str.contains(tag.trim_start_matches('v')) {
-                return Ok(None);
-            }
-        }
-    }
-
-    Ok(Some(tag))
-}
-
-/// 主入口：下载并解压 frpc.exe 到 bin/ 目录
-///
-/// `program_dir` 为程序所在目录，frpc.exe 会解压到 `program_dir/bin/` 下。
-/// 进度通过 `on_progress(downloaded_bytes, total_bytes)` 回调报告
-pub fn download_and_extract_frpc(
-    program_dir: &Path,
-    on_progress: &(dyn Fn(u64, u64) + Sync),
-) -> Result<()> {
-    // 下载目标为 bin/ 子目录
-    let bin_dir = program_dir.join("bin");
-    // 确保 bin/ 目录存在（下载临时文件需要写入此目录）
-    fs::create_dir_all(&bin_dir).context("无法创建 bin 目录")?;
-
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .build()
-        .context("创建 HTTP 客户端失败")?;
-
-    // 1. 获取最新版本号
-    let tag = get_latest_release_tag(&client)?;
-    log::info!("获取到最新 frp 版本: {}", tag);
-
-    // 检查是否已是最新版本，跳过下载
-    let exe_path = bin_dir.join("frpc.exe");
-    if exe_path.exists() {
-        let mut cmd = std::process::Command::new(&exe_path);
-        cmd.arg("--version");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        if let Ok(output) = cmd.output() {
-            let version_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if version_str.contains(tag.trim_start_matches('v')) {
-                log::info!("frpc 已是最新版本 ({}), 跳过下载", tag);
-                return Ok(());
-            }
-        }
-    }
-
-    let file_name = format!("frp_{}_windows_amd64.zip", tag.trim_start_matches('v'));
-    let github_url = format!(
-        "https://github.com/fatedier/frp/releases/download/{}/{}",
-        tag, file_name
+fn fetch(
+    http: &reqwest::blocking::Client,
+    url: &str,
+    asset: &Asset,
+    progress: &impl Fn(u64, u64) -> bool,
+) -> Result<Vec<u8>> {
+    ensure!(
+        (1..=128 * 1024 * 1024).contains(&asset.size),
+        "发布包大小异常"
     );
-
-    // 2. 构建候选 URL 列表（原始地址 + 代理地址）
-    let mut candidate_urls = Vec::new();
-    candidate_urls.push(github_url.clone());
-    for proxy in PROXY_URLS {
-        candidate_urls.push(format!("{}{}", proxy, github_url));
+    let mut response = http
+        .get(url)
+        .send()?
+        .error_for_status()?
+        .take(asset.size + 1);
+    let mut bytes = Vec::new();
+    let mut buf = [0; 65536];
+    loop {
+        let n = response.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buf[..n]);
+        ensure!(progress(bytes.len() as u64, asset.size), "已取消下载");
     }
+    ensure!(bytes.len() as u64 == asset.size, "下载不完整");
+    if let Some(digest) = &asset.digest {
+        ensure!(
+            format!(
+                "sha256:{}",
+                Sha256::digest(&bytes)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            ) == *digest,
+            "SHA-256 校验失败"
+        );
+    }
+    Ok(bytes)
+}
 
-    // 3. 依次尝试下载
-    let zip_path = bin_dir.join("__frpc_download_temp.zip");
-    let mut last_error = String::new();
+fn extract(bytes: Vec<u8>, client: Client, dir: &Path) -> Result<TempPath> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+    let name = format!("{}.exe", client.label());
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        if entry
+            .enclosed_name()
+            .and_then(|p| p.file_name().map(|n| n == name.as_str()))
+            != Some(true)
+        {
+            continue;
+        }
+        ensure!(
+            (2..=256 * 1024 * 1024).contains(&entry.size()),
+            "客户端文件大小异常"
+        );
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        let mut header = [0; 2];
+        entry.read_exact(&mut header)?;
+        ensure!(&header == b"MZ", "不是 Windows 可执行文件");
+        tmp.write_all(&header)?;
+        let size = entry.size();
+        ensure!(
+            std::io::copy(&mut entry.take(size), &mut tmp)? + 2 == size,
+            "可执行文件不完整"
+        );
+        tmp.as_file().sync_all()?;
+        return Ok(tmp.into_temp_path());
+    }
+    anyhow::bail!("压缩包缺少 {name}")
+}
 
-    for url in &candidate_urls {
-        log::info!("尝试下载: {}", url);
-        match download_with_progress(&client, url, &zip_path, on_progress) {
-            Ok(()) => {
-                log::info!("下载成功: {}", url);
-                // 解压到 bin/ 目录
-                match extract_frpc_from_zip(&zip_path, &bin_dir) {
-                    Ok(()) => {
-                        let _ = fs::remove_file(&zip_path);
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        let _ = fs::remove_file(&zip_path);
-                        // frpc.exe 被运行中的进程占用：换镜像重试毫无意义（每次都会解压失败），直接返回
-                        if e.downcast_ref::<FileInUseError>().is_some() {
-                            return Err(anyhow::anyhow!(
-                                "frpc.exe 正在运行或已被占用，无法替换。请先停止所有 frpc 进程后重试。"
-                            ));
-                        }
-                        last_error = format!("解压失败: {}", e);
-                        log::warn!("解压失败 ({}): {}", url, e);
-                        continue;
-                    }
-                }
+pub fn prepare(pkg: &Package, progress: impl Fn(u64, u64) -> bool) -> Result<TempPath> {
+    let http = http(120)?;
+    let dir = crate::config::bin_dir()?;
+    fs::create_dir_all(&dir)?;
+    let a = &pkg.asset;
+    // 仅在 GitHub 提供摘要时使用镜像，防止镜像替换二进制文件。
+    let mut result = fetch(&http, &a.browser_download_url, a, &progress);
+    if a.digest.is_some() {
+        for proxy in PROXY_URLS {
+            if result.is_ok() || !progress(0, a.size) {
+                break;
+            }
+            result = fetch(
+                &http,
+                &format!("{proxy}{}", a.browser_download_url),
+                a,
+                &progress,
+            );
+        }
+    }
+    extract(result?, pkg.client, &dir)
+}
+
+pub fn replace(file: TempPath, target: &Path) -> Result<()> {
+    let mut file = file;
+    for attempt in 0..4 {
+        match file.persist(target) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt == 3 => {
+                return Err(e.error).context("无法替换客户端，请检查权限或文件占用")
             }
             Err(e) => {
-                last_error = format!("下载失败: {}", e);
-                log::warn!("下载失败 ({}): {}", url, e);
-                let _ = fs::remove_file(&zip_path);
-                continue;
+                file = e.path;
+                std::thread::sleep(Duration::from_millis(250));
             }
         }
     }
+    unreachable!()
+}
 
-    Err(anyhow::anyhow!(
-        "所有下载地址均失败，最后的错误: {}",
-        last_error
-    ))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn client_version_outputs() {
+        assert_eq!(parse_version("0.70.1"), Some(Version::new(0, 70, 1)));
+        assert_eq!(parse_version("rathole 0.5.0"), Some(Version::new(0, 5, 0)));
+        assert!(parse_version("rathole 0.10.0") > parse_version("rathole 0.9.9"));
+        assert!(parse_version("unknown").is_none());
+    }
+    #[test]
+    fn staged_install_preserves_other_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for name in ["folder/rathole.exe", "folder/frpc.exe"] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            write!(zip, "MZ{name}").unwrap();
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        for client in [Client::Frpc, Client::Rathole] {
+            let file = extract(bytes.clone(), client, dir.path()).unwrap();
+            let target = dir.path().join(format!("{}.exe", client.label()));
+            fs::write(&target, "old").unwrap();
+            replace(file, &target).unwrap();
+        }
+        for name in ["rathole.exe", "frpc.exe"] {
+            assert_eq!(
+                fs::read_to_string(dir.path().join(name)).unwrap(),
+                format!("MZfolder/{name}")
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "需要 GitHub 网络，仅下载并解压到临时文件，不执行或安装"]
+    fn live_packages() {
+        for client in [Client::Rathole, Client::Frpc] {
+            let packages = catalog(client).unwrap();
+            println!(
+                "{} {} releases, latest {}",
+                client.label(),
+                packages.len(),
+                packages[0].version
+            );
+            assert!(packages.len() > 1);
+            let file = prepare(&packages[0], |_, _| true).unwrap();
+            assert!(file.metadata().unwrap().len() > 100000);
+            println!("{} extracted", client.label());
+        }
+    }
+
+    #[test]
+    fn selects_only_official_stable_windows_packages() {
+        let make = |tag: &str, prerelease: bool, host: &str| {
+            Release{
+            tag_name:tag.into(),body:None,prerelease,draft:false,assets:vec![Asset{
+                name:"rathole-x86_64-pc-windows-msvc.zip".into(),
+                browser_download_url:format!("https://{host}/rathole-org/rathole/releases/download/{tag}/rathole-x86_64-pc-windows-msvc.zip"),
+                size:3000,digest:None,
+            }]
+        }
+        };
+        let client = Client::Rathole;
+        assert!(package(client, make("v0.5.0", false, "github.com")).is_some());
+        assert!(package(client, make("v0.5.0", true, "github.com")).is_none());
+        assert!(package(client, make("v0.5.0-rc.1", false, "github.com")).is_none());
+        assert!(package(client, make("v0.5.0", false, "example.com")).is_none());
+        assert!(package(Client::Frpc, make("v0.5.0", false, "github.com")).is_none());
+    }
+
+    #[test]
+    fn missing_executable_does_not_replace_installed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("frpc.exe");
+        fs::write(&target, "installed").unwrap();
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("frps.exe", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        assert!(extract(zip.finish().unwrap().into_inner(), Client::Frpc, dir.path()).is_err());
+        assert_eq!(fs::read_to_string(target).unwrap(), "installed");
+    }
 }

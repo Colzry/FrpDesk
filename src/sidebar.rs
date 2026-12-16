@@ -1,8 +1,8 @@
 //! 侧边栏渲染：导航菜单 + 服务状态
 
+use gpui::component::{ActiveTheme, IconNamed};
 use gpui::prelude::*;
 use gpui::{div, img, px, FontWeight};
-use gpui_component::{ActiveTheme, IconNamed};
 
 use crate::app::{AppView, Page};
 use crate::icons::AppIcon;
@@ -39,7 +39,7 @@ pub fn render(view: &AppView, cx: &mut Context<AppView>) -> gpui::AnyElement {
 
     div()
         .id("sidebar")
-        .w(px(120.0))
+        .w(px(138.0))
         .h_full()
         .bg(cx.theme().sidebar)
         .flex()
@@ -139,7 +139,7 @@ pub fn render(view: &AppView, cx: &mut Context<AppView>) -> gpui::AnyElement {
                         )
                         .on_click(cx.listener(move |view, _event, _window, cx| {
                             view.switch_page(Page::Settings, cx);
-                            view.detect_frpc_version(cx);
+                            view.detect_versions(cx);
                         }))
                         .child(
                             img(menu_icon(
@@ -162,6 +162,14 @@ pub fn render(view: &AppView, cx: &mut Context<AppView>) -> gpui::AnyElement {
         .child(div().h(px(1.0)).bg(cx.theme().sidebar_border))
         .child(
             div()
+                .id("service-settings")
+                .cursor_pointer()
+                .hover(|d| d.bg(cx.theme().accent))
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.settings_tab = crate::pages::settings::SettingsTab::Service;
+                    view.switch_page(Page::Settings, cx);
+                    cx.notify();
+                }))
                 .px(px(16.0))
                 .py(px(12.0))
                 .flex()
@@ -174,33 +182,7 @@ pub fn render(view: &AppView, cx: &mut Context<AppView>) -> gpui::AnyElement {
                         .text_color(cx.theme().muted_foreground)
                         .child("Windows 服务"),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_x(px(6.0))
-                        .child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(
-                            if view.service_registered {
-                                cx.theme().success
-                            } else {
-                                cx.theme().danger
-                            },
-                        ))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(if view.service_registered {
-                                    cx.theme().success
-                                } else {
-                                    cx.theme().danger
-                                })
-                                .child(if view.service_registered {
-                                    "已注册"
-                                } else {
-                                    "未注册"
-                                }),
-                        ),
-                ),
+                .child(crate::pages::service_badge(view.service_display(), cx)),
         )
         .into_any_element()
 }
