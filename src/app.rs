@@ -645,7 +645,15 @@ impl AppView {
             "restart" | "repair" => PreCheckResult::Pending,
             _ => self.service_status,
         };
-        let task = cx.background_spawn(async move { service::manage(action) });
+        let task = cx.background_spawn(async move {
+            log::info!("开始执行 Windows 服务操作 {action}");
+            let result = service::manage(action);
+            match &result {
+                Ok(()) => log::info!("Windows 服务操作 {action} 已完成"),
+                Err(e) => log::error!("Windows 服务操作 {action} 失败：{e:#}"),
+            }
+            result
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |v, cx| {

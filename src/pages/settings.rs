@@ -449,22 +449,19 @@ fn service(v: &AppView, cx: &Context<AppView>) -> Div {
         Button::new(id)
             .label(label)
             .disabled(disabled)
-            .on_click(cx.listener(move |v, _, _, cx| {
-                let confirmed = match id {
-                    "install" | "repair" => confirm_service(),
-                    "uninstall" => {
-                        rfd::MessageDialog::new()
-                            .set_title("注销 Windows 服务？")
-                            .set_description("将停用进程守护和开机启动，已运行的客户端将继续运行。")
-                            .set_buttons(rfd::MessageButtons::OkCancel)
-                            .show()
-                            == rfd::MessageDialogResult::Ok
-                    }
-                    _ => true,
+            .on_click(cx.listener(move |v, _, window, cx| {
+                let (title, description) = match id {
+                    "install" => ("注册 Windows 服务？", SERVICE_PERMISSIONS),
+                    "repair" => ("修复 Windows 服务？", SERVICE_PERMISSIONS),
+                    "uninstall" => (
+                        "注销 Windows 服务？",
+                        "将停用进程守护和开机启动，已运行的客户端将继续运行。",
+                    ),
+                    _ => return v.service_action(id, cx),
                 };
-                if confirmed {
-                    v.service_action(id, cx);
-                }
+                message::confirm(window, cx, title, description, label, move |v, cx| {
+                    v.service_action(id, cx)
+                });
             }))
     };
     let controls = line().when(v.is_processing, |d| d.child(Spinner::new()));
@@ -546,6 +543,4 @@ fn service(v: &AppView, cx: &Context<AppView>) -> Div {
         })
 }
 
-fn confirm_service() -> bool {
-    rfd::MessageDialog::new().set_title("配置 FrpDesk Windows 服务").set_description("将注册或修复为 LocalService 账户，授权本程序文件的用户所有者和管理员控制实例，允许服务读取程序、bin 和 conf，并写入日志和运行记录。服务异常时自动恢复。请使用可信的独立安装目录。").set_buttons(rfd::MessageButtons::OkCancel).show()==rfd::MessageDialogResult::Ok
-}
+const SERVICE_PERMISSIONS: &str = "将使用 LocalService 账户运行服务，允许程序文件的用户所有者和管理员控制实例。服务可读取程序、bin 和 conf，写入日志和运行记录，并在异常时自动恢复。请确认程序位于可信的独立目录。";

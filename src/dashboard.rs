@@ -693,19 +693,22 @@ pub fn detail(v: &AppView, cx: &mut Context<AppView>) -> AnyElement {
                     })),
                 )
                 .child(
-                    button("clear", "清空").on_click(cx.listener(move |v, _, _, cx| {
-                        if rfd::MessageDialog::new()
-                            .set_title("清空当前实例日志？")
-                            .set_buttons(rfd::MessageButtons::OkCancel)
-                            .show()
-                            == rfd::MessageDialogResult::Ok
-                        {
-                            match runtime::clear(&clr) {
-                                Ok(()) => v.panel.logs.clear(),
-                                Err(e) => v.feedback(Err(e), cx),
-                            }
-                            cx.notify()
-                        }
+                    button("clear", "清空").on_click(cx.listener(move |_, _, window, cx| {
+                        let name = clr.clone();
+                        message::confirm(
+                            window,
+                            cx,
+                            "清空当前实例日志？",
+                            format!("将清空「{name}」的日志，此操作无法撤销。"),
+                            "清空",
+                            move |v, cx| {
+                                match runtime::clear(&name) {
+                                    Ok(()) => v.panel.logs.clear(),
+                                    Err(e) => v.feedback(Err(e), cx),
+                                }
+                                cx.notify()
+                            },
+                        );
                     })),
                 ),
         )
