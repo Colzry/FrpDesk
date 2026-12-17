@@ -1816,6 +1816,7 @@ dependencies = [
  "gpui-kit",
  "log",
  "log4rs",
+ "ntapi",
  "raw-window-handle",
  "reqwest",
  "rfd",

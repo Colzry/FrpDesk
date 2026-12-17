@@ -13,7 +13,7 @@ pub fn service_badge(mode: ServiceDisplay, cx: &gpui::App) -> impl IntoElement {
     let color = match mode {
         Off | Interrupted => theme.danger,
         Guarding => theme.success,
-        AutoStart | Manual => theme.warning,
+        AutoStart | DelayedAutoStart | DelayedGuardStopped | Manual => theme.warning,
         Starting | Stopping | Launching | Changing => theme.info,
         Unknown => theme.muted_foreground,
     };

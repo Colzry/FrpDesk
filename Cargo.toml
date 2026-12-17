@@ -5,8 +5,9 @@ edition = "2021"
 rust-version = "1.100"
 
 [dependencies]
+ntapi = "0.4.3"
 windows-service = "0.8.0"
-windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_IO","Win32_UI_Shell","Win32_UI_WindowsAndMessaging","Win32_UI_Controls","Win32_System_LibraryLoader","Win32_Graphics_Gdi","Win32_System_Registry","Win32_System_Console","Win32_Security_Authorization","Win32_System_SystemInformation","Win32_UI_Input_KeyboardAndMouse"] }
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_System_Services", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_IO","Win32_UI_Shell","Win32_UI_WindowsAndMessaging","Win32_UI_Controls","Win32_System_LibraryLoader","Win32_Graphics_Gdi","Win32_System_Registry","Win32_System_Console","Win32_Security_Authorization","Win32_System_SystemInformation","Win32_UI_Input_KeyboardAndMouse"] }
 gpui = { package = "gpui-kit", version = "1.0", features = ["tree-sitter-toml"] }
 raw-window-handle = "0.6"
 rfd = "0.15"

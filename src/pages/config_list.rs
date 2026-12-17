@@ -1,5 +1,4 @@
-//! 配置列表页面：卡片网格展示所有配置，支持分页（每页最多8个配置 + 1个添加卡 = 9个，3行×3列）
-
+//! 配置列表按窗口高度展示两行或三行，分页栏固定在底部。
 use crate::config::ConfigMeta;
 use crate::icons::AppIcon;
 use crate::message;
@@ -13,37 +12,83 @@ use gpui::{div, px, ClipboardItem, FontWeight};
 
 use crate::app::AppView;
 
-/// 每页最多显示的配置数量（不含添加卡）
-const PAGE_SIZE: usize = 8;
+const COLUMNS: usize = 3;
+const GAP: f32 = 16.;
+const CARD_HEIGHT: f32 = 222.;
+const MIN_CARD_HEIGHT: f32 = 202.;
+const HEADER: f32 = 64.;
+const TOOLBAR: f32 = 76.;
+const FOOTER: f32 = 64.;
 
-pub fn render(view: &mut AppView, cx: &mut Context<AppView>) -> gpui::AnyElement {
+fn height_for(rows: usize, card: f32) -> f32 {
+    HEADER + TOOLBAR + rows as f32 * card + (rows - 1) as f32 * GAP + FOOTER
+}
+
+pub fn min_height() -> f32 {
+    height_for(2, MIN_CARD_HEIGHT)
+}
+
+pub fn initial_height(count: usize, available: f32) -> f32 {
+    let rows = if count > COLUMNS * 2 && available >= height_for(3, MIN_CARD_HEIGHT) {
+        3
+    } else {
+        2
+    };
+    height_for(rows, CARD_HEIGHT)
+        .min(available)
+        .max(min_height())
+}
+
+struct Page {
+    capacity: usize,
+    card_height: f32,
+    index: usize,
+    total: usize,
+    start: usize,
+    end: usize,
+}
+
+impl Page {
+    fn new(height: f32, count: usize, anchor: usize) -> Self {
+        let rows = if height >= height_for(3, MIN_CARD_HEIGHT) {
+            3
+        } else {
+            2
+        };
+        let capacity = COLUMNS * rows;
+        let card_height = ((height - HEADER - TOOLBAR - FOOTER - (rows - 1) as f32 * GAP)
+            / rows as f32)
+            .floor()
+            .clamp(MIN_CARD_HEIGHT, CARD_HEIGHT);
+        let total = count.div_ceil(capacity).max(1);
+        let index = (anchor / capacity).min(total - 1);
+        let start = index * capacity;
+        Self {
+            capacity,
+            card_height,
+            index,
+            total,
+            start,
+            end: (start + capacity).min(count),
+        }
+    }
+}
+
+pub fn render(view: &mut AppView, height: f32, cx: &mut Context<AppView>) -> gpui::AnyElement {
     let configs = view.filtered(cx);
-    let running_keys: Vec<String> = view.running.keys().cloned().collect();
-    let current_page = view
-        .config_page
-        .min(configs.len().saturating_sub(1) / PAGE_SIZE);
-
-    let total_pages = ((configs.len() + PAGE_SIZE - 1) / PAGE_SIZE).max(1);
-    let page_configs: Vec<_> = configs
-        .into_iter()
-        .skip(current_page * PAGE_SIZE)
-        .take(PAGE_SIZE)
-        .collect();
-
-    let mut content = div()
-        .flex_1()
-        .h_full()
-        .bg(cx.theme().background)
-        .flex()
-        .flex_col();
-
+    let page = Page::new(height, configs.len(), view.config_offset);
+    // Keep the previously visible item in view across changes from 6 to 9 and back.
+    if view.config_offset >= configs.len() {
+        view.config_offset = page.start;
+    }
     // 顶部标题栏
     let header = div()
         .flex()
         .items_center()
         .justify_between()
         .px(px(24.0))
-        .py(px(16.0))
+        .h(px(HEADER))
+        .flex_shrink_0()
         .child(
             div()
                 .text_lg()
@@ -66,7 +111,7 @@ pub fn render(view: &mut AppView, cx: &mut Context<AppView>) -> gpui::AnyElement
                     Button::new("add-rathole")
                         .label("+ rathole")
                         .on_click(cx.listener(|view, _, window, cx| {
-                            view.open_add_config(crate::config::RATHOLE_TEMPLATE, window, cx)
+                            view.open_add_config("", crate::config::RATHOLE_TEMPLATE, window, cx)
                         })),
                 )
                 .child(
@@ -75,145 +120,58 @@ pub fn render(view: &mut AppView, cx: &mut Context<AppView>) -> gpui::AnyElement
                         .icon(AppIcon::Plus)
                         .label("frpc")
                         .on_click(cx.listener(|view, _event, window, cx| {
-                            view.open_add_config(crate::config::FRPC_TEMPLATE, window, cx);
+                            view.open_add_config("", crate::config::FRPC_TEMPLATE, window, cx);
                         })),
                 ),
         );
 
-    // 配置卡片网格
     let mut grid = div()
-        .flex()
-        .flex_wrap()
-        .justify_between()
-        .gap_y(px(16.0))
-        .px(px(24.0))
-        .pb(px(16.0));
-
-    for config_item in &page_configs {
-        let is_running = running_keys.contains(&config_item.name);
-        let card = render_config_card(config_item, is_running, view, cx);
+        .grid()
+        .grid_cols(COLUMNS as u16)
+        .gap(px(GAP))
+        .px(px(24.));
+    for meta in &configs[page.start..page.end] {
+        let card = render_config_card(
+            meta,
+            view.running.contains_key(&meta.name),
+            page.card_height,
+            view,
+            cx,
+        );
         grid = grid.child(card);
     }
-
-    // 添加配置的虚线卡片（始终显示在最后）
-    let add_card = div()
-        .w(px(266.0))
-        .h(px(222.0))
-        .rounded(px(8.0))
-        .border_2()
-        .border_dashed()
-        .border_color(cx.theme().border)
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap_y(px(8.0))
-        .cursor_pointer()
-        .hover(|s| s.border_color(cx.theme().primary))
-        .id("add-card")
-        .on_click(cx.listener(|view, _event, window, cx| {
-            view.open_add_config(crate::config::FRPC_TEMPLATE, window, cx);
-        }))
-        .child(
-            div()
-                .text_xl()
-                .text_color(cx.theme().muted_foreground)
-                .child("+"),
-        )
-        .child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child("添加配置"),
-        );
-
-    grid = grid.child(add_card);
-
-    // 补齐最后一行的占位，确保 justify_between 对齐
-    let total_items = page_configs.len() + 1; // 配置卡片 + 添加卡片
-    let remainder = total_items % 3;
-    if remainder != 0 {
-        for _ in 0..(3 - remainder) {
-            grid = grid.child(div().w(px(266.0)).h(px(222.0)));
-        }
-    }
-
-    // 可滚动的内容区域（header 固定，grid + 分页可滚动）
-    let mut scrollable = div()
+    let body = div()
         .flex_1()
+        .min_h_0()
         .id("config-list-scroll")
         .overflow_y_scroll()
-        .child(grid);
-
-    // 分页控件
-    if total_pages > 1 {
-        let has_prev = current_page > 0;
-        let has_next = current_page + 1 < total_pages;
-
-        let pagination = div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap_x(px(12.0))
-            .px(px(24.0))
-            .pb(px(16.0))
-            .child(
-                Button::new("btn-prev-page")
-                    .label("上一页")
-                    .when(!has_prev, |b| b.disabled(true))
-                    .on_click(cx.listener(|view, _event, _window, cx| {
-                        if view.config_page > 0 {
-                            view.config_page -= 1;
-                            cx.notify();
-                        }
-                    })),
-            )
-            .child(
-                div()
+        .when_else(
+            configs.is_empty(),
+            |el| {
+                el.flex()
+                    .items_center()
+                    .justify_center()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!("{}/{}", current_page + 1, total_pages)),
-            )
-            .child(
-                Button::new("btn-next-page")
-                    .label("下一页")
-                    .when(!has_next, |b| b.disabled(true))
-                    .on_click(cx.listener(move |view, _event, _window, cx| {
-                        let total = view.filtered(cx).len().div_ceil(PAGE_SIZE).max(1);
-                        if view.config_page + 1 < total {
-                            view.config_page += 1;
-                            cx.notify();
-                        }
-                    })),
-            );
-
-        scrollable = scrollable.child(pagination);
-    }
-
-    // 处理中指示器
-    if view.is_processing {
-        scrollable = scrollable.child(
-            div()
-                .mx(px(24.0))
-                .mb(px(16.0))
-                .flex()
-                .items_center()
-                .gap_x(px(8.0))
-                .child(Spinner::new())
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("正在处理..."),
-                ),
+                    .child(if view.configs.is_empty() {
+                        "点击右上角的 frpc 或 rathole 添加配置"
+                    } else {
+                        "没有符合筛选条件的配置"
+                    })
+            },
+            |el| el.child(grid),
         );
-    }
 
-    content = content
+    let pagination = pagination(page, view.is_processing, cx);
+    let content = div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .bg(cx.theme().background)
         .child(header)
         .child(crate::dashboard::toolbar(view, cx))
-        .child(scrollable);
-
+        .child(body)
+        .child(pagination);
     div()
         .relative()
         .flex_1()
@@ -225,9 +183,71 @@ pub fn render(view: &mut AppView, cx: &mut Context<AppView>) -> gpui::AnyElement
         .into_any_element()
 }
 
+fn pagination(page: Page, processing: bool, cx: &Context<AppView>) -> gpui::Div {
+    let mut nav = div().flex().items_center().gap_x_2().child(
+        Button::new("btn-prev-page")
+            .label("上一页")
+            .disabled(page.index == 0)
+            .on_click(cx.listener(move |v, _, _, cx| {
+                v.config_offset = page.start.saturating_sub(page.capacity);
+                cx.notify();
+            })),
+    );
+    let first = page
+        .index
+        .saturating_sub(2)
+        .min(page.total.saturating_sub(5));
+    for index in first..(first + 5).min(page.total) {
+        let offset = index * page.capacity;
+        nav = nav.child(
+            Button::new(format!("config-page-{index}"))
+                .label((index + 1).to_string())
+                .min_w(px(32.))
+                .when(index == page.index, |b| b.primary())
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.config_offset = offset;
+                    cx.notify();
+                })),
+        );
+    }
+    let nav = nav.child(
+        Button::new("btn-next-page")
+            .label("下一页")
+            .disabled(page.index + 1 == page.total)
+            .on_click(cx.listener(move |v, _, _, cx| {
+                v.config_offset = page.end;
+                cx.notify();
+            })),
+    );
+    div()
+        .h(px(FOOTER))
+        .flex_shrink_0()
+        .px(px(24.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_x_2()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(format!(
+                    "每页 {} 个  ·  第 {} / {} 页",
+                    page.capacity,
+                    page.index + 1,
+                    page.total
+                ))
+                .when(processing, |d| d.child(Spinner::new()).child("处理中…")),
+        )
+        .child(nav)
+}
+
 fn render_config_card(
     meta: &ConfigMeta,
     is_running: bool,
+    card_height: f32,
     view: &AppView,
     cx: &mut Context<AppView>,
 ) -> gpui::AnyElement {
@@ -299,13 +319,15 @@ fn render_config_card(
     let proxy_empty = meta.proxies.is_empty();
 
     div()
-        .w(px(266.0))
-        .h(px(222.0))
+        .min_w_0()
+        .w_full()
+        .h(px(card_height))
         .rounded(px(8.0))
         .border_1()
         .border_color(cx.theme().border)
         .bg(cx.theme().sidebar)
-        .p(px(12.0))
+        .px(px(12.))
+        .py(px(if card_height < CARD_HEIGHT { 8. } else { 12. }))
         .flex()
         .flex_col()
         .gap_y(px(4.0))
@@ -640,4 +662,55 @@ fn render_config_card(
             actions
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fits_complete_rows_with_footer() {
+        for (count, available, expected, capacity) in [
+            (0, 1080., 664., 6),
+            (6, 1080., 664., 6),
+            (7, 1080., 902., 9),
+            (13, 842., 842., 9),
+            (13, 841., 664., 6),
+            (13, 624., 624., 6),
+        ] {
+            let height = initial_height(count, available);
+            assert_eq!(height, expected);
+            let page = Page::new(height, count, 0);
+            assert_eq!(page.capacity, capacity);
+            assert!(height_for(capacity / COLUMNS, page.card_height) <= height);
+        }
+    }
+
+    #[test]
+    fn paging_does_not_skip_or_duplicate_configs() {
+        for (height, capacity) in [(664., 6), (902., 9)] {
+            for count in 0usize..=100 {
+                let mut anchor = 0;
+                let mut visited = vec![];
+                for index in 0..count.div_ceil(capacity).max(1) {
+                    let page = Page::new(height, count, anchor);
+                    assert_eq!(page.index, index);
+                    assert_eq!(page.total, count.div_ceil(capacity).max(1));
+                    visited.extend(page.start..page.end);
+                    anchor = page.end;
+                }
+                assert_eq!(visited, (0..count).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn resizing_and_removing_the_last_item_keep_a_valid_page() {
+        let page = Page::new(902., 13, 12);
+        assert_eq!((page.start, page.end), (9, 13));
+        let page = Page::new(664., 12, 12);
+        assert_eq!((page.start, page.end), (6, 12));
+        let page = Page::new(664., 0, 12);
+        assert_eq!((page.start, page.end, page.total), (0, 0, 1));
+    }
 }

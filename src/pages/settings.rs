@@ -205,7 +205,7 @@ fn preference(
         Delay => (
             "delay",
             "延迟自启",
-            "让 Windows 在开机后延迟启动服务，注册服务后生效。",
+            "开启后，所有自启实例可能晚几分钟启动。希望开机尽快连接时请关闭，下次开机生效。",
             s.delayed,
         ),
     };
@@ -477,7 +477,8 @@ fn service(v: &AppView, cx: &Context<AppView>) -> Div {
                 "start",
                 match mode {
                     ServiceDisplay::Interrupted => "恢复守护",
-                    ServiceDisplay::AutoStart => "立即执行自启",
+                    ServiceDisplay::AutoStart | ServiceDisplay::DelayedAutoStart => "立即执行自启",
+                    ServiceDisplay::DelayedGuardStopped => "立即启动守护",
                     _ => "启动服务",
                 },
             )

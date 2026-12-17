@@ -54,7 +54,7 @@ pub(crate) struct AppView {
     pub validating: bool,
     toast_id: u64,
     pub status_level: MessageLevel,
-    pub config_page: usize,
+    pub config_offset: usize,
     pub theme_select: Entity<SelectState<Vec<SharedString>>>,
     pub log_level_select: Entity<SelectState<Vec<SharedString>>>,
     pub process_guard: bool,
@@ -104,7 +104,7 @@ impl AppView {
             validating: false,
             toast_id: 0,
             status_level: MessageLevel::Info,
-            config_page: 0,
+            config_offset: 0,
             theme_select: theme_select.clone(),
             log_level_select: log_level_select.clone(),
             process_guard: config::load_settings().process_guard,
@@ -133,7 +133,7 @@ impl AppView {
         self.panel.detail = None;
         self.page = page;
         self.status_message = None;
-        self.config_page = 0;
+        self.config_offset = 0;
     }
 
     pub fn service_display(&self) -> service::ServiceDisplay {
@@ -166,7 +166,10 @@ impl AppView {
             let previous = settings.process_guard;
             settings.process_guard = enable;
             config::save_settings(&settings)?;
-            let result = if enable {
+            let result = if enable && service::read_status() == PreCheckResult::Running {
+                // The one-shot service read guard=false at launch. Reload it without stopping clients.
+                service::manage("restart")
+            } else if enable {
                 service::manage("start")
             } else {
                 service::manage("stop")
@@ -287,7 +290,7 @@ impl AppView {
     ) {
         self.panel.detail = None;
         self.page = page;
-        self.config_page = 0;
+        self.config_offset = 0;
         self.set_status_message(msg, level, cx)
     }
 
@@ -322,28 +325,25 @@ impl AppView {
             self.failed.retain(|n, _| list.iter().any(|m| m.name == *n));
             self.configs = list;
         }
-        let total_pages = (self.configs.len() + 7) / 8;
-        if self.config_page > 0 && self.config_page >= total_pages {
-            self.config_page = total_pages.saturating_sub(1);
-        }
         cx.notify();
     }
 
     pub fn open_add_config(
         &mut self,
-        template: &'static str,
+        name: &str,
+        content: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.panel.original = None;
-        self.edit_name = String::new();
-        self.edit_content = template.into();
+        self.edit_name = name.into();
+        self.edit_content = content.into();
         self.edit_auto_start = true;
         self.status_message = None;
         self.name_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+            .update(cx, |s, cx| s.set_value(name, window, cx));
         self.content_input
-            .update(cx, |s, cx| s.set_value(template, window, cx));
+            .update(cx, |s, cx| s.set_value(content, window, cx));
         self.switch_page(
             Page::ConfigEditor {
                 original_name: None,
@@ -728,7 +728,7 @@ impl AppView {
 impl gpui::Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui::component::WindowExt;
-        if !window.has_active_dialog(cx) && !self.validating {
+        if !window.has_active_dialog(cx) && !self.validating && !self.panel.file_busy {
             self.check_schedule(window, cx);
         }
         let sb = sidebar::render(self, cx);
@@ -736,7 +736,9 @@ impl gpui::Render for AppView {
             crate::dashboard::detail(self, cx)
         } else {
             match &self.page {
-                Page::ConfigList => pages::config_list::render(self, cx),
+                Page::ConfigList => {
+                    pages::config_list::render(self, window.viewport_size().height.into(), cx)
+                }
                 Page::ConfigEditor { .. } => pages::config_editor::render(self, cx),
                 Page::Settings => pages::settings::render(self, cx),
             }
@@ -759,12 +761,18 @@ pub fn run_app(pre_check: PreCheckResult) {
         theme::load_all_themes(cx);
         let saved_theme = theme::load_theme_preference();
         theme::apply_theme(&saved_theme, cx);
-        let bounds = Bounds::centered(None, size(px(1050.0), px(790.0)), cx);
+        let count = config::load_configs().map_or(0, |list| list.len());
+        // Leave room for the native title bar and borders outside the client area.
+        let available = cx
+            .primary_display()
+            .map_or(0., |d| f32::from(d.visible_bounds().size.height) - 56.);
+        let height = pages::config_list::initial_height(count, available);
+        let bounds = Bounds::centered(None, size(px(1050.), px(height)), cx);
         let init = pre_check.clone();
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(1050.0), px(790.0))),
+                window_min_size: Some(size(px(1024.), px(pages::config_list::min_height()))),
                 titlebar: Some(TitlebarOptions {
                     title: Some(SharedString::from("FrpDesk")),
                     ..Default::default()

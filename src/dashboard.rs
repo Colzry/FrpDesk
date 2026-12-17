@@ -1,5 +1,5 @@
 use crate::{
-    app::AppView,
+    app::{AppView, Page},
     client_process::ClientProcess,
     config::{self, ConfigMeta},
     manager::{self, Action},
@@ -9,7 +9,7 @@ use crate::{
 use gpui::{
     component::{
         button::{Button, ButtonVariants},
-        input::{Input, InputState},
+        input::{Input, InputEvent, InputState},
         ActiveTheme, Disableable, Sizable, Size,
     },
     prelude::*,
@@ -38,6 +38,7 @@ pub struct Panel {
     pub history: usize,
     pub pin: Option<String>,
     pub path_changed: bool,
+    pub file_busy: bool,
 }
 impl Panel {
     pub fn new(window: &mut Window, cx: &mut Context<AppView>) -> Self {
@@ -47,9 +48,11 @@ impl Panel {
         let group = input("分组");
         let tags = input("标签，逗号分隔");
         let query = input("搜索日志");
-        cx.observe(&search, |view, _, cx| {
-            view.config_page = 0;
-            cx.notify()
+        cx.subscribe(&search, |view, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                view.config_offset = 0;
+                cx.notify()
+            }
         })
         .detach();
         cx.observe(&query, |_, _, cx| cx.notify()).detach();
@@ -74,6 +77,7 @@ impl Panel {
             history: 0,
             pin: None,
             path_changed: false,
+            file_busy: false,
         }
     }
 }
@@ -89,17 +93,21 @@ pub struct Snapshot {
 pub fn snapshot(detail: Option<String>, paused: bool) -> Snapshot {
     let status = service::read_status();
     let path_changed = status.registered() && service::path_changed().unwrap_or(true);
+    let mut processes = crate::process_snapshot::ProcessSnapshot::default();
     let mut states = vec![];
     let mut error = None;
     match config::load_configs() {
         Ok(all) => {
             for m in all {
-                let p = manager::observed(&m);
+                let p = manager::observed_in(&m, &mut processes);
                 let state = match &p {
                     Ok(Some(_)) => runtime::connection(&m.name),
                     Ok(None) if status == service::PreCheckResult::Running => {
                         manager::failure(&m.name).unwrap_or_default()
                     }
+                    Ok(None) if m.auto_start && status.registered() => manager::failure(&m.name)
+                        .filter(|reason| reason == manager::BOOT_FAILED)
+                        .unwrap_or_default(),
                     Ok(None) => String::new(),
                     Err(_) => "状态未知".into(),
                 };
@@ -140,7 +148,89 @@ pub fn snapshot(detail: Option<String>, paused: bool) -> Snapshot {
         path_changed,
     }
 }
+
+enum FileAction {
+    ImportToml,
+    ExportToml(String),
+    ExportLog(String),
+}
+
+enum FileOutcome {
+    Draft { name: String, content: String },
+    Exported(&'static str),
+}
+
+impl FileAction {
+    fn run(self, path: &std::path::Path) -> anyhow::Result<FileOutcome> {
+        match self {
+            Self::ImportToml => {
+                let name = path
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let content = std::fs::read_to_string(path)?;
+                Ok(FileOutcome::Draft { name, content })
+            }
+            Self::ExportToml(name) => {
+                crate::storage::write(path, config::read_config_content(&name)?)?;
+                Ok(FileOutcome::Exported("配置已导出"))
+            }
+            Self::ExportLog(text) => {
+                crate::storage::write(path, text)?;
+                Ok(FileOutcome::Exported("日志已导出"))
+            }
+        }
+    }
+}
+
 impl AppView {
+    fn choose_file(&mut self, action: FileAction, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel.file_busy {
+            return;
+        }
+        self.panel.file_busy = true;
+        // 同步的 Windows 文件对话框会嵌套处理窗口消息，导致 GPUI 重入。
+        let dialog = rfd::AsyncFileDialog::new().set_parent(window);
+        let handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let file = match &action {
+                FileAction::ImportToml => dialog.add_filter("TOML", &["toml"]).pick_file().await,
+                FileAction::ExportToml(name) => {
+                    dialog
+                        .set_file_name(format!("{name}.toml"))
+                        .save_file()
+                        .await
+                }
+                FileAction::ExportLog(_) => dialog.set_file_name("instance.log").save_file().await,
+            };
+            let result = match file {
+                Some(file) => Some(
+                    cx.background_spawn(async move { action.run(file.path()) })
+                        .await,
+                ),
+                None => None,
+            };
+            let _ = cx.update_window(handle, |_, window, cx| {
+                this.update(cx, |view, cx| {
+                    view.panel.file_busy = false;
+                    cx.notify();
+                    match result {
+                        Some(Ok(FileOutcome::Draft { name, content })) => {
+                            if view.page == Page::ConfigList && view.panel.detail.is_none() {
+                                view.open_add_config(&name, &content, window, cx);
+                            }
+                        }
+                        Some(Ok(FileOutcome::Exported(msg))) => view.feedback(Ok(msg.into()), cx),
+                        Some(Err(err)) => view.feedback(Err(err), cx),
+                        None => {}
+                    }
+                })
+                .ok();
+            });
+        })
+        .detach();
+    }
     pub fn apply_snapshot(&mut self, s: Snapshot, cx: &mut Context<Self>) {
         let prefs = config::load_settings();
         if !self.is_processing {
@@ -186,10 +276,15 @@ impl AppView {
                     }
                     if !state.is_empty() {
                         self.failed.insert(name.clone(), state);
+                    } else if self.failed.get(&name).is_some_and(|s| s == "状态未知") {
+                        self.failed.remove(&name);
                     }
                     self.connection.remove(&name);
                 }
-                Err(_) => {
+                Err(e) => {
+                    if self.failed.get(&name) != Some(&state) {
+                        log::warn!("[{name}] 无法确认客户端状态：{e:#}");
+                    }
                     self.failed.insert(name, state);
                 }
             }
@@ -277,7 +372,7 @@ impl AppView {
                 self.configs = all;
                 self.panel.changed = false;
                 self.panel.files.clear();
-                self.config_page = 0;
+                self.config_offset = 0;
                 self.feedback(Ok("配置已重新扫描".into()), cx)
             }
             Err(e) => self.feedback(Err(e), cx),
@@ -316,7 +411,7 @@ pub fn toolbar(v: &AppView, cx: &mut Context<AppView>) -> impl IntoElement {
                 .label(format!("{label}  {count}"))
                 .on_click(cx.listener(move |v, _, _, cx| {
                     v.panel.filter = i;
-                    v.config_page = 0;
+                    v.config_offset = 0;
                     cx.notify()
                 })),
         );
@@ -373,29 +468,8 @@ pub fn toolbar(v: &AppView, cx: &mut Context<AppView>) -> impl IntoElement {
             stats
                 .child(div().flex_1())
                 .child(
-                    button("import", "导入 TOML").on_click(cx.listener(|v, _, w, cx| {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("TOML", &["toml"])
-                            .pick_file()
-                        {
-                            match std::fs::read_to_string(&path) {
-                                Ok(text) => {
-                                    v.open_add_config("", w, cx);
-                                    v.content_input.update(cx, |s, cx| s.set_value(text, w, cx));
-                                    v.name_input.update(cx, |s, cx| {
-                                        s.set_value(
-                                            path.file_stem()
-                                                .unwrap_or_default()
-                                                .to_string_lossy()
-                                                .to_string(),
-                                            w,
-                                            cx,
-                                        )
-                                    });
-                                }
-                                Err(e) => v.feedback(Err(e.into()), cx),
-                            }
-                        }
+                    button("import", "导入 TOML").on_click(cx.listener(move |v, _, w, cx| {
+                        v.choose_file(FileAction::ImportToml, w, cx);
                     })),
                 )
                 .child(
@@ -420,7 +494,7 @@ pub fn toolbar(v: &AppView, cx: &mut Context<AppView>) -> impl IntoElement {
                     button("kind", ["全部类型", "frpc", "rathole"][v.panel.kind]).on_click(
                         cx.listener(|v, _, _, cx| {
                             v.panel.kind = (v.panel.kind + 1) % 3;
-                            v.config_page = 0;
+                            v.config_offset = 0;
                             cx.notify()
                         }),
                     ),
@@ -429,7 +503,7 @@ pub fn toolbar(v: &AppView, cx: &mut Context<AppView>) -> impl IntoElement {
                     button("sort", ["默认排序", "按名称", "按分组"][v.panel.sort]).on_click(
                         cx.listener(|v, _, _, cx| {
                             v.panel.sort = (v.panel.sort + 1) % 3;
-                            v.config_page = 0;
+                            v.config_offset = 0;
                             cx.notify()
                         }),
                     ),
@@ -596,18 +670,8 @@ pub fn detail(v: &AppView, cx: &mut Context<AppView>) -> AnyElement {
                 .child(
                     button("export", "导出配置")
                         .tooltip("导出文件包含明文令牌")
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            if let Some(p) = rfd::FileDialog::new()
-                                .set_file_name(format!("{exp}.toml"))
-                                .save_file()
-                            {
-                                v.feedback(
-                                    config::read_config_content(&exp)
-                                        .and_then(|s| crate::storage::write(&p, s))
-                                        .map(|_| "配置已导出".into()),
-                                    cx,
-                                )
-                            }
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.choose_file(FileAction::ExportToml(exp.clone()), w, cx);
                         })),
                 )
                 .child(
@@ -680,16 +744,8 @@ pub fn detail(v: &AppView, cx: &mut Context<AppView>) -> AnyElement {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
                 }))
                 .child(
-                    button("save-log", "导出").on_click(cx.listener(move |v, _, _, cx| {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .set_file_name("instance.log")
-                            .save_file()
-                        {
-                            v.feedback(
-                                crate::storage::write(&p, &text).map(|_| "日志已导出".into()),
-                                cx,
-                            )
-                        }
+                    button("save-log", "导出").on_click(cx.listener(move |v, _, w, cx| {
+                        v.choose_file(FileAction::ExportLog(text.clone()), w, cx);
                     })),
                 )
                 .child(
@@ -723,4 +779,42 @@ pub fn detail(v: &AppView, cx: &mut Context<AppView>) -> AnyElement {
         page = page.child(message::toast(&v.status_level, msg, cx.theme()))
     }
     page.into_any_element()
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::{config, FileAction, FileOutcome};
+
+    #[test]
+    fn import_builds_a_draft_without_changing_the_file() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for (name, text) in [
+            ("frpc-demo", config::FRPC_TEMPLATE),
+            ("rathole-demo", config::RATHOLE_TEMPLATE),
+        ] {
+            let path = dir.path().join(format!("{name}.toml"));
+            std::fs::write(&path, text)?;
+            let FileOutcome::Draft {
+                name: draft_name,
+                content,
+            } = FileAction::ImportToml.run(&path)?
+            else {
+                panic!("expected a configuration draft");
+            };
+            assert_eq!(draft_name, name);
+            assert_eq!(content, text);
+            assert_eq!(std::fs::read_to_string(&path)?, text);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn import_reports_missing_or_invalid_utf8_files() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("bad.toml");
+        assert!(FileAction::ImportToml.run(&path).is_err());
+        std::fs::write(&path, [0xff])?;
+        assert!(FileAction::ImportToml.run(&path).is_err());
+        Ok(())
+    }
 }

@@ -12,6 +12,7 @@ mod logger;
 mod manager;
 mod message;
 mod pages;
+mod process_snapshot;
 mod runtime;
 mod service;
 mod sidebar;
@@ -47,6 +48,15 @@ fn ensure_single_instance() -> Option<windows_sys::Win32::Foundation::HANDLE> {
 }
 
 fn main() -> Result<()> {
+    if env::args().nth(1).as_deref() == Some("--stop-client") {
+        init_logging()?;
+        let args: Vec<_> = env::args().skip(2).collect();
+        let [name, pid, created] = args.as_slice() else {
+            anyhow::bail!("需要实例名称和进程标识");
+        };
+        return client_process::stop_managed(name, pid.parse()?, created.parse()?)
+            .inspect_err(|e| log::error!("停止跨账户实例失败：{e:#}"));
+    }
     if env::args().nth(1).as_deref() == Some("--scm") {
         init_logging()?;
         return service::admin(&env::args().nth(2).unwrap_or_default())

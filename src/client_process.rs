@@ -2,6 +2,7 @@
 //! on the same handle used to terminate a recovered process.
 use crate::{
     config::{self, ConfigMeta},
+    process_snapshot::ProcessSnapshot,
     runtime, storage,
 };
 use anyhow::{ensure, Context, Result};
@@ -93,6 +94,17 @@ impl ClientProcess {
         Ok(p)
     }
     pub fn lookup(meta: &ConfigMeta) -> Result<Option<Self>> {
+        Self::lookup_inner(meta, None)
+    }
+
+    pub fn observe(meta: &ConfigMeta, snapshot: &mut ProcessSnapshot) -> Result<Option<Self>> {
+        Self::lookup_inner(meta, Some(snapshot))
+    }
+
+    fn lookup_inner(
+        meta: &ConfigMeta,
+        snapshot: Option<&mut ProcessSnapshot>,
+    ) -> Result<Option<Self>> {
         let file = record(&meta.name)?;
         if !file.try_exists()? {
             return Ok(None);
@@ -101,6 +113,12 @@ impl ClientProcess {
         let handle = match Handle::open(p.pid, false) {
             Ok(h) => h,
             Err(e) if e.raw_os_error() == Some(87) => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let Some(snapshot) = snapshot else {
+                    return Err(e.into());
+                };
+                return Ok(snapshot.matches(&p, &meta.executable()?)?.then_some(p));
+            }
             Err(e) => return Err(e.into()),
         };
         if unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_OBJECT_0 {
@@ -147,8 +165,26 @@ impl ClientProcess {
         log::info!("[{}] 已启动 PID {}", meta.name, p.pid);
         Ok(p)
     }
+    pub fn stop_from_desktop(&self, name: &str) -> Result<()> {
+        match Handle::open(self.pid, true) {
+            Ok(handle) => self.stop_verified(handle),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                storage::valid(name)?;
+                log::info!("[{name}] 请求管理员授权以停止跨账户实例");
+                crate::service::run_elevated(&format!(
+                    "--stop-client {name} {} {}",
+                    self.pid, self.created
+                ))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
     pub fn stop(&self) -> Result<()> {
-        let handle = Handle::open(self.pid, true).context("没有终止权限或进程已退出")?;
+        self.stop_verified(Handle::open(self.pid, true).context("无法打开客户端进程")?)
+    }
+
+    fn stop_verified(&self, handle: Handle) -> Result<()> {
         ensure!(
             handle.identity(self.pid)? == *self,
             "进程身份已变化，已取消停止"
@@ -163,5 +199,83 @@ impl ClientProcess {
             );
         }
         Ok(())
+    }
+}
+
+/// Entry point for the short-lived admin helper. No caller-provided program paths.
+/// The desktop holds the instance lock, so do not recursively dispatch a stop.
+pub(crate) fn stop_managed(name: &str, pid: u32, created: u64) -> Result<()> {
+    let meta = config::find(name)?;
+    let client = ClientProcess::observe(&meta, &mut ProcessSnapshot::default())?
+        .context("找不到匹配的运行记录，已取消停止")?;
+    ensure!(
+        client.pid == pid && client.created == created,
+        "实例已更换进程，已取消停止"
+    );
+    let handle = match Handle::open(client.pid, true) {
+        Ok(h) => h,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => open_service_client(&client)?,
+        Err(e) => return Err(e.into()),
+    };
+    client.stop_verified(handle)?;
+    log::info!("[{name}] 已停止跨账户实例");
+    Ok(())
+}
+
+/// Only the isolated UAC helper may use its existing administrator privilege.
+/// Restore the token before verifying identity and stopping the client.
+fn open_service_client(client: &ClientProcess) -> Result<Handle> {
+    use windows_sys::Win32::{Security::*, UI::Shell::IsUserAnAdmin};
+    unsafe {
+        ensure!(IsUserAnAdmin() != 0, "需要管理员授权才能停止服务账户的实例");
+        let mut raw = 0;
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut raw,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let token = Handle(raw);
+        let mut privilege = std::mem::zeroed::<TOKEN_PRIVILEGES>();
+        privilege.PrivilegeCount = 1;
+        if LookupPrivilegeValueW(
+            std::ptr::null(),
+            SE_DEBUG_NAME,
+            &mut privilege.Privileges[0].Luid,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        privilege.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        let mut previous = std::mem::zeroed::<TOKEN_PRIVILEGES>();
+        let mut len = 0;
+        if AdjustTokenPrivileges(
+            token.0,
+            0,
+            &privilege,
+            std::mem::size_of_val(&previous) as u32,
+            &mut previous,
+            &mut len,
+        ) == 0
+            || GetLastError() == ERROR_NOT_ALL_ASSIGNED
+        {
+            return Err(std::io::Error::last_os_error())
+                .context("管理员账户没有跨账户进程控制权限");
+        }
+        let result = Handle::open(client.pid, true);
+        if AdjustTokenPrivileges(
+            token.0,
+            0,
+            &previous,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error()).context("恢复权限失败，已取消停止");
+        }
+        result.context("无法打开服务账户的客户端")
     }
 }

@@ -146,7 +146,7 @@ fn native_lifecycle_and_rollback() -> Result<()> {
     struct Cleanup;
     impl Drop for Cleanup {
         fn drop(&mut self) {
-            for name in ["default", "fixed", "other"] {
+            for name in ["default", "fixed", "other", "manual"] {
                 let _ = dispatch(name, Action::Stop);
             }
             config::TEST_HOME.with_borrow_mut(|v| *v = None);
@@ -169,16 +169,7 @@ fn native_lifecycle_and_rollback() -> Result<()> {
     for version in ["1.0.0", "2.0.0", "3.0.0"] {
         let path = Client::Frpc.cached(version)?;
         fs::create_dir_all(path.parent().unwrap())?;
-        ensure!(
-            std::process::Command::new("rustc")
-                .arg(&src)
-                .env("MOCK_VERSION", version)
-                .arg("-o")
-                .arg(path)
-                .status()?
-                .success(),
-            "fixture build failed"
-        );
+        crate::manager::build_fixture(&src, &path, Some(version))?;
     }
     for c in [Client::Frpc, Client::Rathole] {
         fs::copy(Client::Frpc.cached("1.0.0")?, c.executable()?)?;
@@ -192,6 +183,20 @@ fn native_lifecycle_and_rollback() -> Result<()> {
     config::edit_meta(fixed)?;
     verify(config::FRPC_TEMPLATE, None)?;
     let start = |name| dispatch(name, Action::Start).map(|p| p.unwrap());
+    // Exercise the actual service startup path with local test binaries and no SCM changes.
+    config::save_config("manual", config::FRPC_TEMPLATE, false)?;
+    for guard in [false, true] {
+        let mut supervisor = crate::manager::Supervisor::default();
+        supervisor.boot(guard)?;
+        assert!(dispatch("manual", Action::Inspect)?.is_none());
+        for name in ["default", "fixed", "other"] {
+            let started = dispatch(name, Action::Inspect)?.expect("auto-start did not launch");
+            assert_eq!(started, start(name)?);
+            supervisor.apply(name, Action::Stop)?;
+        }
+        supervisor.tick();
+        assert!(dispatch("default", Action::Inspect)?.is_none());
+    }
     let fixed = start("fixed")?;
     let other = start("other")?;
     let original = start("default")?;
@@ -199,6 +204,14 @@ fn native_lifecycle_and_rollback() -> Result<()> {
     let mut stale = original.clone();
     stale.created += 1;
     assert!(stale.stop().is_err());
+    use crate::client_process::stop_managed;
+    assert!(stop_managed("default", original.pid, stale.created).is_err());
+    assert!(stop_managed("default", other.pid, other.created).is_err());
+    assert!(stop_managed("../default", original.pid, original.created).is_err());
+    assert_eq!(original, start("default")?);
+    let manual = start("manual")?;
+    stop_managed("manual", manual.pid, manual.created)?;
+    assert!(dispatch("manual", Action::Inspect)?.is_none());
     assert_eq!(original, start("default")?);
     assert!(switch(Client::Frpc, "2.0.0").is_err());
     assert_eq!(

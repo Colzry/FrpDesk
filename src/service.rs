@@ -37,6 +37,7 @@ pub(crate) enum PreCheckResult {
     Unknown,
     Running,
     Stopped,
+    DelayedStopped,
     StoppedUnverified,
     Manual,
     NotRegistered,
@@ -63,6 +64,8 @@ impl PreCheckResult {
             Self::Pending => D::Changing,
             Self::Running if guard => D::Guarding,
             Self::Running => D::Launching,
+            Self::DelayedStopped if guard => D::DelayedGuardStopped,
+            Self::DelayedStopped => D::DelayedAutoStart,
             Self::Stopped | Self::Manual | Self::StoppedUnverified if guard => D::Interrupted,
             Self::StoppedUnverified => D::Unknown,
             Self::Stopped => D::AutoStart,
@@ -76,6 +79,8 @@ impl PreCheckResult {
 pub enum ServiceDisplay {
     Off,
     AutoStart,
+    DelayedAutoStart,
+    DelayedGuardStopped,
     Manual,
     Guarding,
     Interrupted,
@@ -90,6 +95,8 @@ impl ServiceDisplay {
         match self {
             Self::Off => "未启用",
             Self::AutoStart => "已启用开机自启",
+            Self::DelayedAutoStart => "已设延迟自启",
+            Self::DelayedGuardStopped => "守护未运行",
             Self::Manual => "未启用自启",
             Self::Guarding => "守护运行中",
             Self::Interrupted => "守护异常",
@@ -103,6 +110,8 @@ impl ServiceDisplay {
     pub fn hint(self) -> &'static str {
         match self {
             Self::Off => "尚未注册 Windows 服务。仍可在配置列表手动启动客户端。",
+            Self::DelayedAutoStart => "已启用延迟自启。开机后可能需要等待几分钟，执行完成后服务会停止。可点击「立即执行自启」跳过等待。",
+            Self::DelayedGuardStopped => "守护尚未运行。已启用延迟自启，刚开机时可能需要等待几分钟。若已手动停止或不想等待，请点击「立即启动守护」。",
             Self::AutoStart => {
                 "开机时会启动勾选「开机自启动」的实例。任务完成后服务正常退出，客户端可继续运行。"
             }
@@ -115,7 +124,7 @@ impl ServiceDisplay {
             }
             Self::Starting => "正在启动 Windows 服务，请稍候。",
             Self::Stopping => "正在停止 Windows 服务，已启动的客户端将继续运行。",
-            Self::Launching => "正在启动勾选了开机自启动的实例，完成后服务将自动退出。",
+            Self::Launching => "正在检查自启实例。启动后 30 秒内退出会自动重试，最多重试 5 次。检查完成后服务自动退出。",
             Self::Changing => "Windows 服务状态正在变化，请稍候。",
             Self::Unknown => "无法读取 Windows 服务状态，请检查服务访问权限。",
         }
@@ -136,6 +145,40 @@ pub fn read_status() -> PreCheckResult {
     })
 }
 
+// 以 SCM 的实际设置为准。服务停止时无法仅凭状态判断是否仍在等待开机调度。
+fn stopped_status() -> Result<PreCheckResult> {
+    use windows_sys::Win32::System::Services::{
+        QueryServiceConfig2W, SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+        SERVICE_DELAYED_AUTO_START_INFO,
+    };
+    let service = open(ServiceAccess::QUERY_CONFIG)?;
+    if service.query_config()?.start_type != ServiceStartType::AutoStart {
+        return Ok(PreCheckResult::Manual);
+    }
+    let mut info = SERVICE_DELAYED_AUTO_START_INFO {
+        fDelayedAutostart: 0,
+    };
+    let mut needed = 0;
+    // SAFETY: service owns the handle and info is the fixed-size output for this info level.
+    let ok = unsafe {
+        QueryServiceConfig2W(
+            service.raw_handle() as _,
+            SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+            std::ptr::addr_of_mut!(info).cast(),
+            std::mem::size_of_val(&info) as u32,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(if info.fDelayedAutostart != 0 {
+        PreCheckResult::DelayedStopped
+    } else {
+        PreCheckResult::Stopped
+    })
+}
+
 fn check_service_status() -> Result<PreCheckResult> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     let service = match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
@@ -147,13 +190,7 @@ fn check_service_status() -> Result<PreCheckResult> {
     };
     Ok(match service.query_status()?.current_state {
         ServiceState::Running => PreCheckResult::Running,
-        ServiceState::Stopped => {
-            match open(ServiceAccess::QUERY_CONFIG).and_then(|s| Ok(s.query_config()?.start_type)) {
-                Ok(ServiceStartType::AutoStart) => PreCheckResult::Stopped,
-                Ok(_) => PreCheckResult::Manual,
-                Err(_) => PreCheckResult::StoppedUnverified,
-            }
-        }
+        ServiceState::Stopped => stopped_status().unwrap_or(PreCheckResult::StoppedUnverified),
         ServiceState::StartPending => PreCheckResult::Starting,
         ServiceState::StopPending => PreCheckResult::Stopping,
         _ => PreCheckResult::Pending,
@@ -306,12 +343,11 @@ fn run_service() -> Result<()> {
 
     let manager = Arc::new(Mutex::new(crate::manager::Supervisor::default()));
     let guard = config::load_settings().process_guard;
-    if guard {
-        crate::ipc::listen(manager.clone())?;
-    }
+    // Manual Stop must also cancel pending retries during one-shot startup.
+    crate::ipc::listen(manager.clone())?;
     manager.lock().unwrap().boot(guard)?;
     set_service_status(&status_handle, ServiceState::Running)?;
-    while guard && !SERVICE_STOP_REQUESTED.load(Ordering::SeqCst) {
+    while !SERVICE_STOP_REQUESTED.load(Ordering::SeqCst) && manager.lock().unwrap().needs_tick() {
         std::thread::sleep(Duration::from_secs(1));
         if !SERVICE_STOP_REQUESTED.load(Ordering::SeqCst) {
             manager.lock().unwrap().tick();
@@ -488,36 +524,45 @@ pub fn admin(action: &str) -> Result<()> {
     }
 }
 pub fn manage(action: &'static str) -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::{Foundation::*, System::Threading::*, UI::Shell::*};
-    if unsafe { IsUserAnAdmin() } != 0 {
+    if unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } != 0 {
         return admin(action);
     }
+    run_elevated(&format!("--scm {action}"))
+}
+
+// Only launch this executable. Instance names are validated before interpolation.
+pub(crate) fn run_elevated(parameters: &str) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{Foundation::*, System::Threading::*, UI::Shell::*};
     let exe: Vec<u16> = env::current_exe()?
         .as_os_str()
         .encode_wide()
         .chain([0])
         .collect();
     let verb: Vec<u16> = "runas".encode_utf16().chain([0]).collect();
-    let args: Vec<u16> = format!("--scm {action}")
-        .encode_utf16()
-        .chain([0])
-        .collect();
+    let args: Vec<u16> = parameters.encode_utf16().chain([0]).collect();
     unsafe {
         let mut sh: SHELLEXECUTEINFOW = std::mem::zeroed();
         sh.cbSize = std::mem::size_of_val(&sh) as u32;
-        sh.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sh.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
         sh.lpVerb = verb.as_ptr();
         sh.lpFile = exe.as_ptr();
         sh.lpParameters = args.as_ptr();
         if ShellExecuteExW(&mut sh) == 0 {
-            return Err(std::io::Error::last_os_error().into());
+            let err = std::io::Error::last_os_error();
+            anyhow::ensure!(
+                err.raw_os_error() != Some(ERROR_CANCELLED as i32),
+                "已取消管理员授权"
+            );
+            return Err(err.into());
         }
+        anyhow::ensure!(sh.hProcess != 0, "未获取到授权进程");
         let mut code = 1;
-        WaitForSingleObject(sh.hProcess, 60000);
-        GetExitCodeProcess(sh.hProcess, &mut code);
+        let wait = WaitForSingleObject(sh.hProcess, 60000);
+        let exited = wait == WAIT_OBJECT_0 && GetExitCodeProcess(sh.hProcess, &mut code) != 0;
         CloseHandle(sh.hProcess);
-        anyhow::ensure!(code == 0, "服务操作失败或超时，请查看日志");
+        anyhow::ensure!(exited, "等待授权操作超时或失败，请刷新状态");
+        anyhow::ensure!(code == 0, "授权操作失败，请查看管理器日志");
     }
     Ok(())
 }
@@ -536,6 +581,14 @@ mod tests {
         assert_eq!(S::Running.display(true), D::Guarding);
         assert_eq!(S::Running.display(false), D::Launching);
     }
+    #[test]
+    fn delayed_start_does_not_imply_guard_failure_or_success() {
+        assert_eq!(S::DelayedStopped.display(false), D::DelayedAutoStart);
+        assert_eq!(S::DelayedStopped.display(true), D::DelayedGuardStopped);
+        assert!(S::DelayedStopped.registered());
+        assert!(!S::DelayedStopped.busy());
+    }
+
     #[test]
     fn transitions_and_unknown_are_not_guard_failures() {
         for enabled in [false, true] {
