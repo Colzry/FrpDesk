@@ -2,7 +2,7 @@
 
 在 Windows 上用一个窗口管理多个 [frpc](https://github.com/fatedier/frp) 和 [rathole](https://github.com/rathole-org/rathole) 客户端实例。FrpDesk 使用 Rust 和 [GPUI Kit](https://github.com/longbridge/gpui-kit) 构建，提供配置编辑、版本管理、实时日志和可选的 Windows 服务。
 
-[下载 Windows x64 版](https://github.com/Colzry/FrpDesk/releases/latest) · [v1.5.0 更新说明](releases/v1.5.0.md) · [首次使用](#首次使用) · [从旧版升级](#从旧版升级) · [Windows 服务](#windows-服务) · [源码编译](#编译)
+[下载 Windows x64 版](https://github.com/Colzry/FrpDesk/releases/latest) · [首次使用](#首次使用) · [从旧版升级](#从旧版升级) · [Windows 服务](#windows-服务) · [源码编译](#编译)
 
 ![FrpDesk v1.5.0 配置列表，展示 frpc 和 rathole 的运行状态、地址及端口](image/config.png)
 

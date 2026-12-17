@@ -60,5 +60,4 @@ jobs:
         with:
           # 指定要上传到 Release 的文件路径
           files: target/release/frpdesk.exe
-          body_path: ${{ hashFiles(format('releases/{0}.md', github.ref_name)) != '' && format('releases/{0}.md', github.ref_name) || '' }}
-          generate_release_notes: ${{ hashFiles(format('releases/{0}.md', github.ref_name)) == '' }}
+          generate_release_notes: true
